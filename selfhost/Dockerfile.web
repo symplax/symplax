@@ -1,0 +1,31 @@
+# The dashboard, for a self-hosted install. Built once and published; it works
+# for every install because it calls the API on its own address (/api), and the
+# install's nginx sends /api and /socket.io to the API container.
+#
+#   docker build -f selfhost/Dockerfile.web -t symplax-web .
+FROM node:20-slim AS deps
+WORKDIR /app
+COPY package.json package-lock.json .npmrc ./
+RUN npm ci --no-audit --no-fund
+
+FROM node:20-slim AS build
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+ENV NEXT_TELEMETRY_DISABLED=1 \
+    SYMPLAX_STANDALONE=1 \
+    NEXT_PUBLIC_API_URL=/api \
+    NEXT_PUBLIC_SYMPLAX_MODE=selfhosted
+RUN npm run build
+
+FROM node:20-slim
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
+LABEL org.opencontainers.image.source="https://github.com/symplax/symplax"
+WORKDIR /app
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
+COPY --from=build /app/.next/standalone ./
+COPY --from=build /app/.next/static ./.next/static
+COPY --from=build /app/public ./public
+USER node
+EXPOSE 3000
+CMD ["node", "server.js"]

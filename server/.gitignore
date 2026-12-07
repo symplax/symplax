@@ -1,0 +1,16 @@
+# This directory can also be worked on independently from the frontend.
+node_modules/
+dist/
+coverage/
+
+.env*
+!.env.example
+
+*.log
+.cache-aws-costs.json
+__pycache__/
+*.pyc
+.DS_Store
+
+# Symplax's own provider costs for the pricing tests; never commit
+tests/private/

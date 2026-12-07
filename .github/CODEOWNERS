@@ -1,0 +1,13 @@
+# Who must review a change. Pair this with branch protection on main, with "Require review from
+# Code Owners" turned on: a push to main deploys Symplax Cloud, so nothing merges unreviewed.
+
+*                                        @Lazy-Code-X01
+
+# Places where a mistake reaches every install or every server.
+/.github/                                @Lazy-Code-X01
+/selfhost/                               @Lazy-Code-X01
+/public/install.sh                       @Lazy-Code-X01
+/server/prisma/                          @Lazy-Code-X01
+/server/src/lib/agent-template.ts        @Lazy-Code-X01
+/LICENSE                                 @Lazy-Code-X01
+/SECURITY.md                             @Lazy-Code-X01

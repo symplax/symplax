@@ -1,0 +1,11 @@
+# Only the dashboard is built from the repository root (selfhost/Dockerfile.web).
+.git
+node_modules
+.next
+server
+cli
+agent
+selfhost
+**/*.log
+.env*
+tsconfig.tsbuildinfo

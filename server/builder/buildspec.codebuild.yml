@@ -1,0 +1,960 @@
+# Symplax CodeBuild + BuildKit builder (buildspec).
+# THIS FILE IS THE LIVE ONE. The project reads it from
+# s3://symplax-codebuild-buildspec/buildspec.yml; publish with
+# `./publish-buildspec.sh` after editing. It used to be pasted inline, which
+# capped it at 25600 characters and meant the repo copy silently rotted.
+# Notes: server/builder/README-build-args.md.
+# Backend passes REPO_URL, COMMIT_SHA, ECR_IMAGE_URI, DEPLOYMENT_ID,
+# EXECUTION_ID, SYMPLAX_API_URL, BUILD_TOKEN, ROOT_PATH, GITHUB_TOKEN,
+# BUILD_ARGS_JSON, AWS_DEFAULT_REGION via env overrides.
+version: 0.2
+phases:
+  build:
+    commands:
+      - |
+        set -uo pipefail
+        REGISTRY=$(echo "$ECR_IMAGE_URI" | cut -d/ -f1)
+        CACHE="$(echo "$ECR_IMAGE_URI" | cut -d. -f1).dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com/symplax-builder-cache"
+
+        # >>> sx-shared: callbacks. Also runs on a customer's server for a self-hosted
+        # build (server/src/lib/local-build.ts), so it must not use AWS.
+        # ---- callbacks to the Symplax API (same endpoints as the Fargate builder) ----
+        jesc() { python3 -c 'import json,sys;print(json.dumps(sys.stdin.read())[1:-1])'; }
+        # Lines are spooled and sent in batches by a background shipper, about once
+        # a second. Sending each one and waiting for the reply took about half a
+        # second a line from here, which was most of a long build's time.
+        LOG_SPOOL=/tmp/sx-log-spool
+        LOG_STOP=/tmp/sx-log-stop
+        LOG_DIRECT=0
+        : > "$LOG_SPOOL"; rm -f "$LOG_STOP"
+        # Each line carries the millisecond it was printed. Sent a second's
+        # worth at a time, lines stamped on arrival all shared one time and the
+        # dashboard could only show them in blocks.
+        log() {
+          echo "[$(date -u +%H:%M:%S)] $1"
+          local m="${1//$'\n'/ }"
+          local at="${EPOCHREALTIME:-}"; at="${at/[.,]/}"
+          printf '%s\t%s\t%s\n' "${2:-info}" "${at:0:13}" "$m" >> "$LOG_SPOOL"
+          [ "$LOG_DIRECT" = 1 ] && ship_logs
+          return 0
+        }
+        ship_logs() {
+          local batch="$LOG_SPOOL.sending"
+          if [ ! -s "$batch" ]; then
+            [ -s "$LOG_SPOOL" ] || return 0
+            mv "$LOG_SPOOL" "$batch" && : >> "$LOG_SPOOL"
+            sleep 0.1  # lets a write that opened the old file before the move finish
+          fi
+          # Up to 200 lines a request. A batch that could not be sent stays for the next round.
+          python3 - "$batch" "$EXECUTION_ID" > /tmp/sx-log-bodies <<'PY'
+        import json, sys
+        rows = []
+        for raw in open(sys.argv[1], encoding='utf-8', errors='replace'):
+            raw = raw.rstrip('\n')
+            level, _, rest = raw.partition('\t')
+            at, _, msg = rest.partition('\t')
+            row = {'level': 'error' if level == 'error' else 'info', 'message': msg}
+            if at.isdigit():
+                row['at'] = int(at)
+            rows.append(row)
+        for i in range(0, len(rows), 200):
+            print(json.dumps({'executionId': sys.argv[2], 'messages': rows[i:i + 200]}))
+        PY
+          local body ok=1
+          while IFS= read -r body; do
+            printf '%s' "$body" | curl -s -f --max-time 20 -X POST -H "Content-Type: application/json" \
+              -H "x-build-token: ${BUILD_TOKEN}" --data-binary @- \
+              "${SYMPLAX_API_URL}/api/builds/log" >/dev/null 2>&1 || ok=0
+          done < /tmp/sx-log-bodies
+          [ "$ok" = 1 ] && rm -f "$batch"
+          return 0
+        }
+        ( while [ ! -e "$LOG_STOP" ]; do sleep 1; ship_logs; done ) &
+        LOG_SHIPPER=$!
+        # Everything still spooled goes before the build reports its outcome, so
+        # the last lines are never missing from the page.
+        flush_logs() {
+          [ "$LOG_DIRECT" = 1 ] && return 0
+          touch "$LOG_STOP"; wait "$LOG_SHIPPER" 2>/dev/null
+          LOG_DIRECT=1
+          ship_logs; ship_logs; ship_logs
+        }
+        trap flush_logs EXIT
+        complete() {
+          local ok=$1; local em; em=$(printf '%s' "${2:-}" | jesc); local vol="${3:-}"; local port="${4:-0}"
+          local ds; ds=$(printf '%s' "${5:-}" | jesc); local db; db=$(printf '%s' "${6:-}" | jesc)
+          local body="{\"deploymentId\":\"$DEPLOYMENT_ID\",\"executionId\":\"$EXECUTION_ID\",\"imageUri\":\"$ECR_IMAGE_URI\",\"success\":$ok,\"errorMessage\":\"$em\",\"volumes\":\"$vol\",\"detectedPort\":$port,\"detectedStartCommand\":\"$ds\",\"detectedBuildCommand\":\"$db\"}"
+          flush_logs
+          local i code
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 -X POST \
+              -H "Content-Type: application/json" -H "x-build-token: ${BUILD_TOKEN}" \
+              -d "$body" "${SYMPLAX_API_URL}/api/builds/complete" 2>/dev/null)
+            [ "${code#2}" != "$code" ] && return 0
+            echo "[diag] completion attempt $i http=$code"; sleep 3
+          done
+          return 0  # best-effort, never let a callback failure fail the build
+        }
+        fail() { complete false "$1"; exit 1; }
+        # BuildKit's plain progress, turned into the build log: the noise dropped and
+        # a real failure levelled as an error. Used by every build, hosted or on a
+        # customer's own server.
+        build_log_filter() {
+          while IFS= read -r l; do
+            echo "$l" | grep -qE '^#[0-9]+ (DONE|CACHED|sha256:|extracting|exporting|transferring|naming|resolve |load |importing|preparing)' && continue
+            echo "$l" | grep -qE 'npm (notice|warn)|npm fund|packages are looking for funding|New major version of npm|^\[notice\]|^WARNING: pip' && continue
+            # An app's first build has no cache of its own yet. BuildKit says so
+            # as "ERROR: failed to configure registry cache importer ... not
+            # found" and carries on, so a healthy build showed a red error line.
+            echo "$l" | grep -q 'failed to configure registry cache importer' && continue
+            c=$(echo "$l" | sed -E 's/^#[0-9]+ [0-9]+\.[0-9]+ //; s/^#[0-9]+ //')
+            # Levelled, so a failure is visibly a failure. Everything here
+            # arrived as info before, which left the one line that mattered
+            # looking exactly like the 200 lines of apt output above it.
+            #
+            # Matched narrowly on purpose: a bare "error" would catch
+            # "0 errors" and "error-handling", and a log where everything is
+            # red says no more than one where nothing is.
+            if [ -n "$c" ]; then
+              case "$c" in
+                # "⨯ word" with nothing after it is Next listing a disabled
+                # experiment, not a failure: `⨯ turbopackServerFastRefresh`
+                # was being coloured red next to a genuinely failed build.
+                # A real one reads `⨯ Next.js build worker exited with ...`,
+                # so the rule is a mark followed by more than one word.
+                "⨯ "*" "*) log "$c" error ;;
+                "⨯ "*) log "$c" ;;
+                # [cause] is where Postgres and friends put the actual reason,
+                # and it was arriving as info under a red line that only said
+                # a query failed.
+                ERROR*|*"npm ERR!"*|*"failed to solve"*|*"Error:"*|*"error TS"*|*"did not complete successfully"*|*"encountered an error"*|*"Error occurred"*|*"[cause]"*)
+                  log "$c" error ;;
+                *) log "$c" ;;
+              esac
+            fi
+          done
+        }
+        # <<< sx-shared: callbacks
+
+        log "Setting the stage..."
+        aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null 2>&1 || fail "ECR login failed"
+        if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin >/dev/null 2>&1 || log "Docker Hub login failed — continuing with anonymous pulls"; fi
+        # BuildKit builder with the docker-container driver, enables registry cache + push.
+        docker buildx create --use --name sx --driver docker-container --buildkitd-flags '--allow-insecure-entitlement network.host' >/dev/null 2>&1 || docker buildx use sx
+
+        # >>> sx-shared: prepare. Clone, then make the Dockerfile and the build flags.
+        # Also runs on a customer's server for a self-hosted build, so no AWS in here.
+        log "Grabbing your latest code..."
+        AUTH_URL="$REPO_URL"
+        if [ -n "${GITHUB_TOKEN:-}" ]; then AUTH_URL=$(printf '%s' "$REPO_URL" | sed "s#https://#https://x-access-token:${GITHUB_TOKEN}@#"); fi
+        git clone --depth 1 "$AUTH_URL" repo >/dev/null 2>&1 || fail "Could not download your code. If the repository is private, give Symplax access (Apps, New app, Adjust GitHub App permissions), then redeploy."
+        cd repo
+        git fetch --depth 1 origin "$COMMIT_SHA" >/dev/null 2>&1 && git checkout -q "$COMMIT_SHA" 2>/dev/null || true
+        REPO_ROOT="$PWD"
+        cd "${ROOT_PATH:-.}"
+        SHORT_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "${COMMIT_SHA:0:7}")
+        log "Cloned at commit $SHORT_SHA"
+
+        # A Dockerfile that lives somewhere other than the build context.
+        #
+        # ROOT_PATH used to mean two things at once: where the Dockerfile is,
+        # and what the build can see. Docker has always kept those separate
+        # (`docker build -f sub/Dockerfile .`), and a monorepo needs them
+        # separate: a Dockerfile under frontend/ that does `COPY backend/shared
+        # ...` needs the repository root as its context, and setting ROOT_PATH
+        # to frontend/ to find it also shrank the context to frontend/, so
+        # every path in it resolved under the wrong directory and the build
+        # died on "/frontend: not found".
+        #
+        # DOCKERFILE_PATH is repository-root relative and independent of
+        # ROOT_PATH, which now means the context and nothing else. Copying it
+        # in rather than passing -f keeps every step below unchanged: they all
+        # read and rewrite ./Dockerfile, and a -f would have left them editing
+        # a file the build no longer used.
+        if [ -n "${DOCKERFILE_PATH:-}" ]; then
+          SX_DF="$REPO_ROOT/$DOCKERFILE_PATH"
+          [ -f "$SX_DF" ] || fail "No Dockerfile at $DOCKERFILE_PATH. Check the Dockerfile path in your app's settings."
+          # -ef is false when ./Dockerfile does not exist, so the copy still
+          # runs; it only suppresses cp refusing to copy a file onto itself.
+          [ "$SX_DF" -ef "./Dockerfile" ] || cp "$SX_DF" ./Dockerfile
+          log "Using the Dockerfile at $DOCKERFILE_PATH"
+        fi
+
+        if [ ! -f Dockerfile ]; then
+          # No Dockerfile, auto-generate one from language detection. Ported from the
+          # Fargate builder's generate_dockerfile(), minus Kaniko hacks: BuildKit runs
+          # Alpine/musl natively so bases are used as-is and Rust builds multi-stage.
+          log "No Dockerfile found — figuring out what you're building..."
+          DETECTED=$(python3 - . <<'PYEOF'
+        import json, os, re, sys
+
+        src = sys.argv[1]
+        # Symplax's copies of the official base images sit in the same registry the app image is pushed to, so
+        # the address comes from there. A build on a customer's own server has a local tag with no registry, so
+        # it gets the bare name, which local-build.sh rewrites to the official image.
+        _push_host = os.environ.get('ECR_IMAGE_URI', '').split('/')[0]
+        ECR = (_push_host + '/symplax-base-images') if '.dkr.ecr.' in _push_host else 'symplax-base-images'
+
+        # Settings-tab overrides; empty means keep auto-detection. START_COMMAND
+        # replaces the final CMD for any language, BUILD_COMMAND only where the
+        # detector models a build step (Node.js today). Set by buildApp().
+        START_COMMAND = os.environ.get('START_COMMAND', '').strip()
+        BUILD_COMMAND = os.environ.get('BUILD_COMMAND', '').strip()
+
+        def write(content, build=None):
+            content = content.strip() + '\n'
+            if START_COMMAND:
+                content = re.sub(r'(?m)^CMD .*$', 'CMD ["sh", "-c", ' + json.dumps(START_COMMAND) + ']', content)
+            with open(os.path.join(src, 'Dockerfile'), 'w') as f:
+                f.write(content)
+
+            sd = None
+            m = re.search(r'(?m)^CMD (\[.*\])\s*$', content)
+            if m:
+                try:
+                    p = json.loads(m.group(1))
+                    sd = p[2] if len(p) == 3 and p[0] in ('sh', 'bash') and p[1] == '-c' else ' '.join(p)
+                except Exception:
+                    pass
+            json.dump({'start': sd, 'build': build}, open(os.path.join(src, '.symplax-meta.json'), 'w'))
+
+        def exists(*paths):
+            return any(os.path.exists(os.path.join(src, p)) for p in paths)
+
+        def read_file(path):
+            try:
+                return open(os.path.join(src, path)).read()
+            except:
+                return ''
+
+        # Laravel. Checked before Node.js: almost every Laravel app has a
+        # package.json for Vite, and was being built as a Node app. Apache serves
+        # public/ on $PORT; Composer installs before the code is copied but runs its
+        # scripts (package:discover needs artisan) only after; Vite assets are built
+        # in the same image because the Laravel Vite plugins can call artisan.
+        if exists('artisan') and exists('composer.json'):
+            try:
+                _lpkg = json.loads(read_file('package.json')) if exists('package.json') else {}
+            except Exception:
+                _lpkg = {}
+            _assets = bool((_lpkg.get('scripts') or {}).get('build'))
+            _npm = 'npm ci' if exists('package-lock.json') else 'npm install'
+            _node = (f'COPY --from={ECR}:node-20-slim /usr/local/bin/node /usr/local/bin/node\n'
+                     f'COPY --from={ECR}:node-20-slim /usr/local/lib/node_modules /usr/local/lib/node_modules\n'
+                     'RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx') if _assets else ''
+            _asset_build = (f'RUN {BUILD_COMMAND}' if BUILD_COMMAND else f'RUN {_npm} && npm run build && rm -rf node_modules') if _assets else ''
+            # The newest PHP that composer.json allows: Laravel 12 and later pull in
+            # Symfony packages that need 8.4, while the constraint often says ^8.2.
+            try:
+                _want = str((json.loads(read_file('composer.json')).get('require') or {}).get('php') or '')
+            except Exception:
+                _want = ''
+            def _v(t):
+                n = [int(x) for x in re.findall(r'[0-9]+', t)[:3]]
+                return tuple(n + [0] * (3 - len(n)))
+            def _ok(cand, cond):
+                lo, hi = cand + (0,), cand + (99,)
+                cond = cond.strip()
+                if not cond or cond == '*':
+                    return True
+                m = re.match(r'^(>=|<=|>|<|!=|=|==|\^|~)?v?([0-9][0-9.*x]*)$', cond)
+                if not m:
+                    return True
+                op, ver = m.group(1) or '', m.group(2)
+                parts = [p for p in ver.split('.') if p not in ('*', 'x')]
+                v = _v('.'.join(parts))
+                if op == '^':
+                    return hi >= v and lo < (v[0] + 1, 0, 0)
+                if op == '~':
+                    top = (v[0] + 1, 0, 0) if len(parts) <= 2 else (v[0], v[1] + 1, 0)
+                    return hi >= v and lo < top
+                if op == '>=': return hi >= v
+                if op == '>':  return hi > v
+                if op == '<=': return lo <= v
+                if op == '<':  return lo < v
+                if op == '!=': return True
+                k = min(len(parts), 2)
+                return cand[:k] == v[:k]
+            def _allows(cand):
+                if not _want:
+                    return True
+                return any(all(_ok(cand, c) for c in re.split(r'[ ,]+', alt.strip()) if c)
+                           for alt in re.split(r'[|][|]?', _want))
+            # A linked database arrives as DATABASE_URL (or MYSQL_URL). Laravel 11 and
+            # later read DB_URL and default DB_CONNECTION to sqlite, so the link did
+            # nothing. Mapped in PHP itself, so the web server, workers and artisan
+            # all see it; anything the user set wins. Base64 so no quoting survives
+            # into the Dockerfile.
+            import base64 as _b64
+            _envphp = _b64.b64encode('''<?php
+        (function () {
+            $get = function ($k) { $v = getenv($k); return $v !== false && $v !== '' ? $v : null; };
+            $set = function ($k, $v) { putenv($k . '=' . $v); $_ENV[$k] = $v; $_SERVER[$k] = $v; };
+            $url = $get('DB_URL') ?: $get('DATABASE_URL') ?: $get('MYSQL_URL');
+            if (!$url) return;
+            if (!$get('DB_URL')) $set('DB_URL', $url);
+            if (!$get('DB_CONNECTION')) {
+                $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+                $map = ['postgres' => 'pgsql', 'postgresql' => 'pgsql', 'pgsql' => 'pgsql', 'mysql' => 'mysql', 'mariadb' => 'mysql'];
+                if (isset($map[$scheme])) $set('DB_CONNECTION', $map[$scheme]);
+            }
+        })();
+        '''.replace('\n        ', '\n').encode()).decode()
+            _php = next((f'{a}.{b}' for a, b in [(8, 4), (8, 3), (8, 2)] if _allows((a, b))), '8.4')
+            # php-<v>-laravel already has the extensions, Redis and Composer compiled in
+            # (base-images/php-laravel.Dockerfile). Compiling them took minutes a build.
+            write(f"""
+        FROM {ECR}:php-{_php}-laravel
+        WORKDIR /var/www/html
+        RUN echo {_envphp} | base64 -d > /usr/local/etc/php/symplax-env.php && echo 'auto_prepend_file=/usr/local/etc/php/symplax-env.php' > /usr/local/etc/php/conf.d/zz-symplax-env.ini
+        {_node}
+        RUN a2enmod rewrite headers && sed -ri 's!DocumentRoot /var/www/html$!DocumentRoot /var/www/html/public!' /etc/apache2/sites-available/000-default.conf && sed -ri 's/^Listen 80$/Listen ${{PORT}}/' /etc/apache2/ports.conf && sed -ri 's/<VirtualHost [*]:80>/<VirtualHost *:${{PORT}}>/' /etc/apache2/sites-available/000-default.conf
+        RUN {{ echo '<Directory /var/www/html/public>'; echo '    AllowOverride All'; echo '    Require all granted'; echo '</Directory>'; echo 'ServerName localhost'; }} > /etc/apache2/conf-enabled/laravel.conf
+        COPY composer.json composer.lock* ./
+        RUN composer install --no-dev --no-scripts --no-autoloader --no-interaction --prefer-dist
+        COPY . .
+        RUN composer dump-autoload --optimize --no-dev --no-interaction
+        {_asset_build}
+        RUN mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache && (php artisan storage:link || true) && chown -R www-data:www-data storage bootstrap/cache
+        ENV PORT=8080 LOG_CHANNEL=stderr
+        EXPOSE 8080
+        CMD ["apache2-foreground"]
+        """, build=('npm run build' if _assets else None))
+            print(f'Detected: Laravel, served by Apache on PHP {_php}')
+            sys.exit(0)
+
+        # Node.js
+        if exists('package.json'):
+            try:
+                pkg = json.loads(read_file('package.json'))
+            except:
+                pkg = {}
+
+            scripts  = pkg.get('scripts', {})
+            deps     = {**pkg.get('dependencies', {}), **pkg.get('devDependencies', {})}
+            build    = scripts.get('build', '')
+
+            # Which Node the app actually asked for.
+            #
+            # Every Node app was built on 20 regardless of what it declared,
+            # and the mismatch never said so. An app on engines >=24 failed
+            # with "Failed to import module unrun", a package it does not
+            # depend on and that is not missing: its bundler needed it only
+            # because Node 20 cannot strip TypeScript, which Node 22 and
+            # above do natively. Nothing in that error points at the Node
+            # version, and the same build runs fine on a developer's machine.
+            #
+            # engines.node first, since it is the declaration npm itself
+            # enforces, then .nvmrc, which is what most repos actually keep
+            # current. Only the major matters; the base images are per-major.
+            _node_major = None
+            _eng = (pkg.get('engines') or {}).get('node') or ''
+            _m = re.search(r'(\d+)', _eng)
+            if _m:
+                _node_major = int(_m.group(1))
+                # ">=14" means 14 or anything newer, not 14 itself. The images
+                # below 18 are built on a Debian whose package servers are gone,
+                # so taking the lowest number failed in apt-get, in an app that
+                # runs fine on the default. A range with a ceiling keeps it.
+                if _node_major < 18 and '>' in _eng and '<' not in _eng:
+                    _node_major = 20
+            if _node_major is None:
+                for _f in ('.nvmrc', '.node-version'):
+                    _raw = read_file(_f).strip().lstrip('v')
+                    _m = re.match(r'(\d+)', _raw)
+                    if _m:
+                        _node_major = int(_m.group(1))
+                        break
+
+            # 18 and 20 are mirrored into ECR; anything else comes from Docker
+            # Hub by tag. Pulling straight from Hub is slower and subject to
+            # rate limits, so this is deliberately the uncommon path rather
+            # than the default, and an unknown major is honoured rather than
+            # silently downgraded, being built on the wrong runtime is worse
+            # than a slower pull.
+            _ECR_NODE = {18: f'{ECR}:node-18-alpine', 20: f'{ECR}:node-20-slim'}
+            if _node_major and _node_major not in _ECR_NODE:
+                node_base  = f'node:{_node_major}-slim'
+                node_label = f'node:{_node_major}-slim (requested by this app)'
+            else:
+                _use = _node_major or 20
+                node_base  = _ECR_NODE.get(_use, _ECR_NODE[20])
+                node_label = f'node:{_use}-slim'
+
+            # Package manager, prefer ci/frozen installs (faster, deterministic)
+            #
+            # When there is a build step, dev dependencies are asked for
+            # explicitly rather than by omitting --omit=dev. The install runs
+            # with the app's own variables sourced, and every package manager
+            # treats NODE_ENV=production as "skip devDependencies". So an app
+            # that sets NODE_ENV=production, which is the correct thing for it
+            # to set and what our own docs tell people to do, silently lost
+            # its build tooling: `npm ci` installed no devDependencies and the
+            # build died on "tsdown: not found", naming a package that is
+            # right there in package.json.
+            #
+            # Nothing in the log says why, because the omission is npm obeying
+            # an environment variable nobody passed to it on purpose.
+            if exists('yarn.lock'):
+                install   = 'yarn install --frozen-lockfile' + (' --production=false' if build else '')
+                lock_copy = 'COPY yarn.lock ./'
+            elif exists('pnpm-lock.yaml'):
+                install   = 'npm install -g pnpm && pnpm install --frozen-lockfile' + (' --prod=false' if build else '')
+                lock_copy = 'COPY pnpm-lock.yaml ./'
+            elif exists('package-lock.json'):
+                install   = 'npm ci --include=dev' if build else 'npm ci --omit=dev'
+                lock_copy = 'COPY package-lock.json ./'
+            else:
+                install   = 'npm install --include=dev' if build else 'npm install'
+                lock_copy = ''
+
+            # Dependencies that compile C++ at install time.
+            #
+            # node:20-slim ships no compiler and no Python, so a package that
+            # builds from source dies inside `npm ci` with a wall of node-gyp
+            # output whose headline is "Could not find any Python installation
+            # to use". That names Python, which is not the real requirement and
+            # not the thing that is missing in any way a reader can act on: the
+            # requirement is a C toolchain, and adding Python alone still fails.
+            #
+            # Detected rather than always installed, because the toolchain is
+            # roughly 200 MB and most Node apps need none of it. node-gyp-build
+            # and node-gyp appear in the lockfile of anything that compiles; the
+            # names below are the common offenders, kept for yarn and pnpm
+            # lockfiles where the npm marker does not appear.
+            _lock = (read_file('package-lock.json') + read_file('yarn.lock')
+                     + read_file('pnpm-lock.yaml') + read_file('npm-shrinkwrap.json'))
+            NATIVE_DEPS = ('argon2', 'bcrypt', 'better-sqlite3', 'sqlite3', 'canvas',
+                           'node-sass', 'zeromq', 'serialport', 'node-pty', 'sodium-native',
+                           're2', 'isolated-vm', 'cpu-features', 'ssh2', 'grpc', 'unix-dgram')
+            _needs_toolchain = (
+                'node-gyp-build' in _lock or 'node_modules/node-gyp' in _lock
+                or any(d in deps for d in NATIVE_DEPS)
+            )
+            # python3 is what node-gyp looks for; make and g++ are what it then
+            # uses. All three or none: two of the three is still a failed build.
+            toolchain = ' python3 make g++' if _needs_toolchain else ''
+
+            # Prisma's postinstall runs `prisma generate`, which needs the
+            # schema. The schema is not next to package.json, so with only the
+            # manifests copied the install fails before the source arrives:
+            # "Could not find Prisma Schema". Copying just the schema keeps the
+            # dependency layer cacheable, where moving COPY . . above the
+            # install would reinstall everything on every code change.
+            prisma_copy = ''
+            if exists('prisma/schema.prisma'):
+                prisma_copy = 'COPY prisma ./prisma'
+            elif exists('schema.prisma'):
+                prisma_copy = 'COPY schema.prisma ./'
+
+            # Static frontend (Vite / CRA / Vue CLI / Angular): a build step, no
+            # server. Most have no production start script, so the generic Node
+            # path below cannot run them. Build, then serve the output directly.
+            _backend_frameworks = ('next', 'nuxt', '@nestjs/core', 'express', 'fastify', 'remix', '@remix-run/node')
+            _is_backend = any(f in deps for f in _backend_frameworks)
+            if not _is_backend and build:
+                if 'vite' in deps:
+                    _static_framework, _out_dir = 'Vite', 'dist'
+                elif 'react-scripts' in deps:
+                    _static_framework, _out_dir = 'Create React App', 'build'
+                elif '@vue/cli-service' in deps:
+                    _static_framework, _out_dir = 'Vue CLI', 'dist'
+                elif '@angular/cli' in deps or '@angular-devkit/build-angular' in deps:
+                    _static_framework, _out_dir = 'Angular', 'dist'
+                else:
+                    _static_framework = None
+
+                if _static_framework:
+                    write(f"""
+        FROM {ECR}:node-20-slim AS builder
+        WORKDIR /app
+        COPY package*.json ./
+        {lock_copy}
+        {prisma_copy}
+        RUN {install}
+        COPY . .
+        RUN npm run build
+
+        FROM {ECR}:python-3.11-slim
+        WORKDIR /app
+        COPY --from=builder /app/{_out_dir} /app
+        EXPOSE 8080
+        CMD ["sh", "-c", "python3 -m http.server ${{PORT:-8080}} --directory /app"]
+        """)
+                    print(f'Detected: {_static_framework} (static) — serving {_out_dir}/ output')
+                    sys.exit(0)
+
+            # Framework label
+            framework = 'Node.js'
+            if 'next'          in deps: framework = 'Next.js'
+            elif 'nuxt'        in deps: framework = 'Nuxt'
+            elif '@nestjs/core' in deps: framework = 'NestJS'
+            elif 'express'     in deps: framework = 'Express'
+            elif 'fastify'     in deps: framework = 'Fastify'
+            elif 'remix'       in deps or '@remix-run/node' in deps: framework = 'Remix'
+
+            # Use npm run so node_modules/.bin is in PATH
+            build_cmd = f'RUN {BUILD_COMMAND}' if BUILD_COMMAND else ('RUN npm run build' if build else '')
+            # An entry file, not a command: the default was 'node index.js' and this
+            # prepended node again, giving `node node index.js`.
+            start_cmd = 'npm run start' if 'start' in scripts else 'node ' + next(
+                (f for f in [pkg.get('main'), 'index.js', 'server.js', 'app.js', 'index.mjs',
+                 'server.mjs', 'serve.mjs', 'src/index.js'] if f and exists(f)), 'index.js')
+
+            write(f"""
+        FROM {node_base}
+        RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confold" libgcc-s1 libstdc++6 openssl{toolchain} && rm -rf /var/lib/apt/lists/*
+        WORKDIR /app
+        COPY package*.json ./
+        {lock_copy}
+        {prisma_copy}
+        RUN {install}
+        COPY . .
+        {build_cmd}
+        EXPOSE 3000
+        CMD ["sh", "-c", "{start_cmd}"]
+        """, build=(BUILD_COMMAND or (scripts.get('build') if build else None)))
+            print(f'Detected: {framework} — using {node_label}')
+            sys.exit(0)
+
+        # Python
+        if exists('requirements.txt', 'pyproject.toml', 'setup.py', 'setup.cfg'):
+            reqs = read_file('requirements.txt').lower()
+
+            if exists('manage.py') or 'django' in reqs:
+                proj = next((d for d in os.listdir(src)
+                             if os.path.exists(os.path.join(src, d, 'wsgi.py'))), None)
+                wsgi = f'{proj}.wsgi:application' if proj else None
+                # Use PORT env var so runtime -e PORT=X overrides correctly
+                cmd  = f'gunicorn {wsgi} --bind 0.0.0.0:${{PORT:-8000}} --workers 2' if wsgi \
+                       else 'python manage.py runserver 0.0.0.0:${PORT:-8000}'
+                framework = 'Django'
+            elif 'fastapi' in reqs:
+                for candidate in ['main.py', 'app.py', 'server.py', 'api.py']:
+                    if exists(candidate):
+                        mod = candidate.replace('.py', '')
+                        break
+                else:
+                    mod = 'main'
+                cmd       = f'uvicorn {mod}:app --host 0.0.0.0 --port ${{PORT:-8000}}'
+                framework = 'FastAPI'
+            else:
+                for candidate in ['app.py', 'main.py', 'server.py', 'run.py', 'application.py']:
+                    if exists(candidate):
+                        mod = candidate.replace('.py', '')
+                        code = read_file(candidate)
+                        m    = re.search(r'(\w+)\s*=\s*Flask\s*\(', code)
+                        var  = m.group(1) if m else 'app'
+                        break
+                else:
+                    mod, var = 'app', 'app'
+                cmd       = f'gunicorn {mod}:{var} --bind 0.0.0.0:${{PORT:-8000}} --workers 2'
+                framework = 'Flask'
+
+            req_copy    = 'COPY requirements.txt ./' if exists('requirements.txt') else 'COPY pyproject.toml ./'
+            req_install = 'RUN pip install --no-cache-dir -r requirements.txt' if exists('requirements.txt') \
+                          else 'RUN pip install --no-cache-dir -e .'
+
+            write(f"""
+        FROM {ECR}:python-3.11-slim
+        WORKDIR /app
+        {req_copy}
+        {req_install}
+        COPY . .
+        ENV PORT=8000
+        EXPOSE 8000
+        CMD ["sh", "-c", "{cmd}"]
+        """)
+            print(f'Detected: {framework} — using python:3.11-slim')
+            sys.exit(0)
+
+        # Go
+        if exists('go.mod'):
+            gosum_copy  = 'COPY go.sum ./' if exists('go.sum') else ''
+            gosum_tidy  = '' if exists('go.sum') else 'RUN go mod tidy -e || true'
+
+            # Detect the port the app actually listens on
+            import glob as _glob
+            go_files = _glob.glob(os.path.join(src, '**/*.go'), recursive=True)
+            all_go   = '\n'.join(read_file(f) for f in go_files)
+
+            expose_port  = 8080   # default
+            env_port_str = 'ENV PORT=8080'
+
+            # App reads PORT from environment, we control it via ENV
+            if 'os.Getenv("PORT")' in all_go or "os.Getenv(`PORT`)" in all_go:
+                expose_port  = 8080
+                env_port_str = 'ENV PORT=8080'
+            else:
+                # App hardcodes a port in ListenAndServe / Listen / Addr
+                _pm = re.search(
+                    r'(?:ListenAndServe|ListenAndServeTLS|\.Addr)\s*[\(=]\s*["\x60]:(\d+)',
+                    all_go
+                )
+                if _pm:
+                    expose_port  = int(_pm.group(1))
+                    env_port_str = ''          # app ignores PORT env, don't set it
+                # else: no port found, keep default 8080 + ENV PORT=8080
+
+            write(f"""
+        FROM {ECR}:golang-1.22-alpine
+        WORKDIR /app
+        ENV GONOSUMDB=* GOFLAGS=-mod=mod GOPROXY=off CGO_ENABLED=0 GOOS=linux
+        COPY . .
+        RUN go build -o app .
+        {env_port_str}
+        EXPOSE {expose_port}
+        CMD ["./app"]
+        """)
+            print('Detected: Go — using golang:1.22-alpine')
+            sys.exit(0)
+
+        # Ruby
+        if exists('Gemfile'):
+            gem = read_file('Gemfile').lower()
+            if 'rails' in gem:
+                cmd       = 'bundle exec rails server -b 0.0.0.0 -p ${PORT:-3000}'
+                framework = 'Rails'
+            elif exists('config.ru'):
+                cmd       = 'bundle exec puma -b tcp://0.0.0.0:${PORT:-3000}'
+                framework = 'Ruby (Rack)'
+            else:
+                entry = next((f for f in ['app.rb', 'main.rb', 'server.rb'] if exists(f)), 'app.rb')
+                cmd   = f'bundle exec ruby {entry}'
+                framework = 'Ruby'
+
+            write(f"""
+        FROM {ECR}:ruby-3.2-alpine
+        WORKDIR /app
+        RUN apk add --no-cache build-base libffi-dev
+        COPY Gemfile* ./
+        RUN bundle install
+        COPY . .
+        ENV PORT=3000
+        EXPOSE 3000
+        CMD ["sh", "-c", "{cmd}"]
+        """)
+            print(f'Detected: {framework} — using ruby:3.2-alpine')
+            sys.exit(0)
+
+        # Java (Maven)
+        if exists('pom.xml'):
+            write(f"""
+        FROM {ECR}:java-21-maven AS builder
+        WORKDIR /app
+        COPY pom.xml .
+        RUN mvn dependency:go-offline -q
+        COPY src ./src
+        RUN mvn package -DskipTests -q
+
+        FROM {ECR}:java-21-jre-alpine
+        WORKDIR /app
+        COPY --from=builder /app/target/*.jar app.jar
+        EXPOSE 8080
+        CMD ["java", "-jar", "app.jar"]
+        """)
+            print('Detected: Java (Maven) — using eclipse-temurin:21')
+            sys.exit(0)
+
+        # Java (Gradle)
+        if exists('build.gradle', 'build.gradle.kts'):
+            write(f"""
+        FROM {ECR}:gradle-8-jdk21 AS builder
+        WORKDIR /app
+        COPY . .
+        RUN gradle bootJar --no-daemon -q 2>/dev/null || gradle jar --no-daemon -q
+
+        FROM {ECR}:java-21-jre-alpine
+        WORKDIR /app
+        COPY --from=builder /app/build/libs/*.jar app.jar
+        EXPOSE 8080
+        CMD ["java", "-jar", "app.jar"]
+        """)
+            print('Detected: Java (Gradle) — using eclipse-temurin:21')
+            sys.exit(0)
+
+        # PHP
+        if exists('composer.json', 'index.php', 'artisan'):
+            write(f"""
+        FROM {ECR}:php-8.2-apache
+        WORKDIR /var/www/html
+        COPY . .
+        RUN if [ -f composer.json ]; then \
+              curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer && \
+              composer install --no-dev --optimize-autoloader; \
+            fi
+        EXPOSE 80
+        CMD ["apache2-foreground"]
+        """)
+            print('Detected: PHP, using php:8.2-apache')
+            sys.exit(0)
+
+        # Rust
+        # BuildKit builds multi-stage natively, no native pre-compile hack needed.
+        if exists('Cargo.toml'):
+            cargo    = read_file('Cargo.toml')
+            m        = re.search(r'^name\s*=\s*"([^"]+)"', cargo, re.MULTILINE)
+            bin_name = m.group(1) if m else 'app'
+
+            write(f"""
+        FROM {ECR}:rust-1.88-alpine AS builder
+        WORKDIR /app
+        RUN apk add --no-cache musl-dev
+        COPY . .
+        RUN cargo build --release
+
+        FROM {ECR}:alpine-3.19
+        WORKDIR /app
+        COPY --from=builder /app/target/release/{bin_name} .
+        EXPOSE 8080
+        CMD ["./{bin_name}"]
+        """)
+            print('Detected: Rust — building with cargo (multi-stage)')
+            sys.exit(0)
+
+        # Bare script (no manifest). A single dependency-free file is still
+        # runnable, so with no manifest at all fall back to a conventional
+        # entrypoint name, or the sole candidate if exactly one is unambiguous.
+        _backend_markers = [
+            'package.json', 'requirements.txt', 'pyproject.toml', 'setup.py',
+            'go.mod', 'Gemfile', 'Cargo.toml', 'pom.xml', 'build.gradle',
+            'composer.json', 'artisan',
+        ]
+        if not any(exists(m) for m in _backend_markers):
+            def _find_entry(names, exts):
+                entry = next((n for n in names if exists(n)), None)
+                if entry:
+                    return entry
+                candidates = [
+                    f for f in os.listdir(src)
+                    if f.endswith(exts) and os.path.isfile(os.path.join(src, f))
+                ]
+                return candidates[0] if len(candidates) == 1 else None
+
+            _node_entry = _find_entry(
+                ['index.js', 'server.js', 'app.js', 'main.js', 'index.mjs'],
+                ('.js', '.mjs'),
+            )
+            _py_entry = _find_entry(
+                ['main.py', 'app.py', 'server.py'],
+                ('.py',),
+            ) if not _node_entry else None
+
+            if _node_entry:
+                write(f"""
+        FROM {ECR}:node-20-slim
+        WORKDIR /app
+        COPY . .
+        EXPOSE 3000
+        CMD ["node", "{_node_entry}"]
+        """)
+                print(f'Detected: Node.js bare script (no package.json) — running {_node_entry} directly')
+                sys.exit(0)
+            elif _py_entry:
+                write(f"""
+        FROM {ECR}:python-3.11-slim
+        WORKDIR /app
+        COPY . .
+        EXPOSE 8080
+        CMD ["python3", "{_py_entry}"]
+        """)
+                print(f'Detected: Python bare script (no requirements.txt) — running {_py_entry} directly')
+                sys.exit(0)
+
+        # Static HTML / CSS / JS
+        # Matches repos with only frontend files, no backend manifest of any kind
+        _has_html = any(
+            f.endswith(('.html', '.htm'))
+            for f in os.listdir(src)
+            if os.path.isfile(os.path.join(src, f))
+        )
+        if _has_html and not any(exists(m) for m in _backend_markers):
+            write(f"""
+        FROM {ECR}:python-3.11-slim
+        WORKDIR /app
+        COPY . .
+        EXPOSE 8080
+        CMD ["sh", "-c", "python3 -m http.server ${{PORT:-8080}} --directory /app"]
+        """)
+            print('Detected: Static HTML — serving with python http.server on port 8080')
+            sys.exit(0)
+
+        # Unknown
+        print('ERROR: Could not detect language. Please add a Dockerfile to your repository.')
+        sys.exit(1)
+        PYEOF
+        ) || fail "$DETECTED"
+          log "$DETECTED"
+        else
+          log "Dockerfile found — building directly..."
+          # Tiny quality-of-life patch: a Prisma app on an Alpine Node base needs
+          # openssl in its existing `apk add` line (musl libssl) or it bakes the wrong
+          # engine. Never changes the base image. BuildKit builds everything else as-is.
+          if { [ -f prisma/schema.prisma ] || ls prisma/*.prisma >/dev/null 2>&1; } && grep -qiE '^FROM[[:space:]]+[^[:space:]]*node:[^[:space:]]*alpine' Dockerfile; then
+            awk '/^FROM.*node:.*alpine/{print; print "RUN apk add --no-cache openssl"; next} {print}' Dockerfile > Dockerfile.__sx && mv Dockerfile.__sx Dockerfile
+            log "Ensured openssl for Prisma on Alpine"
+          fi
+        fi
+
+        # ---- build-time variables (see server/builder/README-build-args.md)
+        # Frontends compile config into the bundle at build time, so a
+        # runtime-only variable is absent and the build often dies prerendering.
+        # ARG/ENV goes after every FROM since most Dockerfiles declare no ARG.
+        set --
+        if [ -n "${BUILD_ARGS_JSON:-}" ]; then
+          SX_AF=/tmp/sx-build-args
+          SX_NAMES=$(python3 - "$SX_AF" <<'PYEOF'
+        import json,os,re,shlex,sys
+        try:
+            a=json.loads(os.environ.get('BUILD_ARGS_JSON') or '{}')
+            a=a if isinstance(a,dict) else {}
+        except Exception:
+            a={}
+        # Legal identifiers only: these are written into a Dockerfile, so a name
+        # holding a newline could add its own instructions to the build.
+        ns=sorted(k for k in a if re.match(r'^[A-Za-z_][A-Za-z0-9_]*$',str(k)))
+        if ns:
+            inj=[]
+            for n in ns: inj+=['ARG '+n,'ENV '+n+'=$'+n]
+            o=[];c=False
+            for l in open('Dockerfile').read().split(chr(10)):
+                o.append(l);w=c;s=l.strip()
+                c=False if s.startswith('#') else s.endswith(chr(92))
+                # Skip continuations: in `RUN x \` then `FROM y`, FROM is an argument.
+                if not w and re.match('^[ '+chr(9)+']*FROM[ '+chr(9)+']',l,re.I): o+=inj
+            open('Dockerfile','w').write(chr(10).join(o))
+        # Shell-quoted so a value with spaces or $(...) stays one literal argument.
+        open(sys.argv[1],'w').write(' '.join(shlex.quote(p) for n in ns for p in ('--build-arg',n+'='+str(a[n]))))
+        print(' '.join(ns))
+        PYEOF
+        )
+          if [ -n "$SX_NAMES" ]; then
+            SX_FLAGS=$(cat "$SX_AF")
+            eval "set -- $SX_FLAGS"
+          fi
+          rm -f "$SX_AF"
+        fi
+
+        # ---- build-time secrets ------------------------------------------
+        # The variables that are NOT browser-exposed, mounted rather than baked.
+        #
+        # Build args stop at public prefixes because they persist in the
+        # finished image, where a DATABASE_URL or a signing key has no business
+        # being. That left a real gap: a Next app on Payload or Prisma needs
+        # its secrets *during* `next build`, because prerendering a page
+        # initialises them, and such a build failed with "missing secret key"
+        # while the variable sat correctly set for runtime.
+        #
+        # BuildKit exposes a secret only for the RUN that mounts it. Verified:
+        # the value reaches the build, and afterwards it is absent from the
+        # image's Config.Env, from docker history, and /run/secrets does not
+        # exist in the image at all.
+        if [ -n "${BUILD_SECRETS_JSON:-}" ]; then
+          SX_ENV_FILE=/tmp/sx-build-env
+          SX_SECRET_NAMES=$(python3 - "$SX_ENV_FILE" <<'SECEOF'
+        import json, os, re, shlex, sys
+
+        raw = os.environ.get('BUILD_SECRETS_JSON') or ''
+        try:
+            secrets = json.loads(raw) if raw.strip() else {}
+            if not isinstance(secrets, dict):
+                secrets = {}
+        except Exception:
+            secrets = {}
+
+        names = sorted(k for k in secrets if re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', str(k)))
+        if not names:
+            print('')
+            sys.exit(0)
+
+        # Written outside the build context on purpose, so a COPY . . cannot pull it
+        # into an image.
+        with open(sys.argv[1], 'w') as f:
+            for n in names:
+                f.write(n + '=' + shlex.quote(str(secrets[n])) + chr(10))
+
+        # Prefix every shell-form RUN so the build sees the environment the container
+        # will. set -a exports what is sourced, which is what a build tool reading
+        # process.env needs; the -f guard keeps the RUN working if the mount is absent.
+        PREFIX = 'set -a; [ -f /run/secrets/sxenv ] && . /run/secrets/sxenv; set +a; '
+        MOUNT = '--mount=type=secret,id=sxenv '
+
+        out = []
+        continued = False
+        for ln in open('Dockerfile').read().split(chr(10)):
+            was_continuation = continued
+            s = ln.strip()
+            continued = False if s.startswith('#') else s.endswith(chr(92))
+            m = None if was_continuation else re.match('^([ ' + chr(9) + ']*)RUN[ ' + chr(9) + ']+(.*)$', ln)
+            # Exec form has no shell to source into, and a heredoc carries its own body
+            # that rewriting the opening line would strand.
+            if m and not m.group(2).lstrip().startswith('[') and '<<' not in m.group(2):
+                indent, rest = m.group(1), m.group(2)
+                flags = ''
+                while rest.startswith('--'):
+                    p = rest.split(None, 1)
+                    flags += p[0] + ' '
+                    rest = p[1] if len(p) > 1 else ''
+                out.append(indent + 'RUN ' + MOUNT + flags + PREFIX + rest)
+            else:
+                out.append(ln)
+
+        open('Dockerfile', 'w').write(chr(10).join(out))
+        print(' '.join(names))
+        SECEOF
+        )
+          if [ -n "$SX_SECRET_NAMES" ]; then
+            # Appended to the same positional list the build args use, rather
+            # than a string the shell would have to word-split. Splitting an
+            # unquoted variable happens to work in bash and not in zsh, which
+            # is exactly the kind of difference that does not show up until it
+            # is running somewhere else.
+            set -- "$@" --secret "id=sxenv,src=$SX_ENV_FILE"
+          fi
+        fi
+
+        PORT=$(grep -iE '^[[:space:]]*EXPOSE[[:space:]]+[0-9]+' Dockerfile 2>/dev/null | head -1 | grep -oE '[0-9]+' | head -1 || echo 0)
+        [ "${PORT:-0}" != "0" ] && log "App will be served on port $PORT"
+        VOLS=$(grep -iE '^[[:space:]]*VOLUME[[:space:]]+' Dockerfile 2>/dev/null | sed -E 's/^[[:space:]]*VOLUME[[:space:]]+//i' | tr -d '[]"' | tr ',' '\n' | grep '^/' | sort -u | tr '\n' ',' | sed 's/,$//' || echo "")
+        [ -n "$VOLS" ] && log "Detected persistent volumes: $VOLS"
+
+        DSTART=""; DBUILD=""; META_PATH=".symplax-meta.json"
+        if [ -f "$META_PATH" ]; then
+          IFS=$'\n' read -r DSTART DBUILD <<< "$(python3 -c "
+        import json,sys
+        try:
+            d=json.load(open(sys.argv[1]))
+        except Exception:
+            d={}
+        print(d.get('start') or ''); print(d.get('build') or '')" "$META_PATH" 2>/dev/null)"
+          rm -f "$META_PATH"
+        fi
+
+        # <<< sx-shared: prepare
+
+        # Each app keeps its own cache. There used to be one for everyone, and every
+        # build replaced it, so an app's next deploy reused nothing whenever any
+        # other app had built in between. The old shared one is still read, as a
+        # fallback for an app's first build.
+        log "Cooking your Docker image..."
+        set +e
+        docker buildx build . \
+          --builder sx \
+          "$@" \
+          --tag "$ECR_IMAGE_URI" \
+          --cache-from "type=registry,ref=$CACHE:app-$DEPLOYMENT_ID" \
+          --cache-from "type=registry,ref=$CACHE" \
+          --cache-to "type=registry,ref=$CACHE:app-$DEPLOYMENT_ID,mode=max,image-manifest=true,oci-mediatypes=true" \
+          --push --progress=plain 2>&1 | build_log_filter
+        BUILD_RC=${PIPESTATUS[0]}
+        [ "$BUILD_RC" -ne 0 ] && fail "Docker build failed (exit $BUILD_RC)"
+
+        rm -f /tmp/sx-build-env
+        log "Image ready"
+        complete true "" "$VOLS" "${PORT:-0}" "$DSTART" "$DBUILD"
+        # Build succeeded, its outcome (not the best-effort callback) is the exit code.
+        exit 0
+
+
+
+

@@ -1,0 +1,62 @@
+name: Bug report
+description: Something does not work the way it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. For a security problem, do not file it here. See the security policy instead.
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it happen?
+      options:
+        - Symplax Self-Hosted
+        - Symplax Cloud
+        - Both, or not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Self-hosted shows it under Settings, then Updates.
+      placeholder: "0.1.11"
+  - type: input
+    id: system
+    attributes:
+      label: Server system
+      description: For Self-Hosted, the operating system and processor of the server Symplax runs on.
+      placeholder: "Ubuntu 24.04, x86"
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Go to ...
+        2. Click ...
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        On a self-hosted server: `cd /opt/symplax && docker compose logs --tail 200 api`.
+        Remove tokens, passwords, database addresses and anything private first.
+      render: shell
+  - type: checkboxes
+    id: clean
+    attributes:
+      label: Before you send
+      options:
+        - label: I removed secrets, tokens and private addresses from everything above.
+          required: true

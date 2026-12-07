@@ -1,0 +1,3 @@
+api.symplax.com {
+    reverse_proxy symplax-api:3001
+}

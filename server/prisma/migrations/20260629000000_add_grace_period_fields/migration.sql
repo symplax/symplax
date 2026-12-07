@@ -1,0 +1,3 @@
+ALTER TABLE "users" ADD COLUMN "graceEmail1SentAt" TIMESTAMP(3);
+ALTER TABLE "users" ADD COLUMN "graceEmail3SentAt" TIMESTAMP(3);
+ALTER TABLE "users" ADD COLUMN "lockedAt" TIMESTAMP(3);

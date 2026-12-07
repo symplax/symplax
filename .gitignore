@@ -1,0 +1,71 @@
+# Dependencies
+node_modules/
+**/node_modules/
+.pnp
+.pnp.*
+
+# Framework and build output
+.next/
+out/
+build/
+dist/
+coverage/
+.turbo/
+.cache/
+.eslintcache
+*.tsbuildinfo
+next-env.d.ts
+
+# Test output
+playwright-report/
+test-results/
+
+# Environment files and local secrets
+.env*
+!.env.example
+!**/.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Logs and runtime state
+*.log
+*.pid
+*.pid.lock
+*.seed
+*.sqlite
+*.sqlite3
+.cache-aws-costs.json
+
+# Temporary files
+tmp/
+temp/
+.tmp/
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+
+# Editors and local AI tools
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.idea_modules/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+*.sublime-workspace
+.claude/
+.codex/
+.agents/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Hosting providers
+.vercel/

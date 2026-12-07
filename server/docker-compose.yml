@@ -1,0 +1,121 @@
+services:
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    container_name: symplax-pgbouncer
+    restart: always
+    environment:
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=${DB_NAME}
+      - POOL_MODE=transaction
+      - SERVER_POOL_SIZE=10
+      - MAX_CLIENT_CONN=200
+      - AUTH_TYPE=plain
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - symplax-network
+
+  redis:
+    image: redis:7-alpine
+    container_name: symplax-redis
+    restart: always
+    # appendonly is the entire point of this service. Jobs have to survive the
+    # API restarting, and an in-memory-only Redis would lose exactly the work
+    # this queue exists to protect.
+    #
+    # noeviction is not optional either: BullMQ stores job state as ordinary
+    # keys, so any eviction policy silently deletes in-flight jobs under memory
+    # pressure and the queue quietly loses work instead of erroring.
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis_data:/data
+    networks:
+      - symplax-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  symplax-api:
+    image: ${SYMPLAX_API_IMAGE:-server-symplax-api}
+    build: .
+    container_name: symplax-api
+    restart: always
+    # Docker sends SIGTERM then SIGKILLs after 10s by default. The API drains
+    # its queue workers on SIGTERM and that can take up to 20, so the default
+    # would kill a worker mid-provision on every deploy, exactly the failure
+    # the queue exists to prevent.
+    stop_grace_period: 40s
+    # Docker's default log file goes with the container, so every deploy wiped
+    # the API's history. The journal outlives the container and rotates itself:
+    #   journalctl CONTAINER_NAME=symplax-api --since "3 days ago"
+    logging:
+      driver: journald
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    networks:
+      - symplax-network
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: symplax-db
+    restart: always
+    environment:
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_DB=${DB_NAME}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - symplax-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  caddy:
+    image: caddy:latest
+    container_name: symplax-proxy
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - symplax-api
+    networks:
+      - symplax-network
+
+networks:
+  symplax-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/symplax/symplax/security/policy
+    about: Report it privately. Please do not open a public issue.
+  - name: Documentation
+    url: https://docs.symplax.com
+    about: Install, update, back up and restore Symplax Self-Hosted.

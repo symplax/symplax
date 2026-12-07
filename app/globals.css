@@ -1,0 +1,488 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 0 0% 9%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 0 0% 9%;
+
+    --popover: 0 0% 100%;
+    --popover-foreground: 0 0% 9%;
+
+    --primary: 160 84% 39%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 0 0% 96%;
+    --secondary-foreground: 0 0% 9%;
+
+    --muted: 0 0% 96%;
+    --muted-foreground: 0 0% 45%;
+
+    --accent: 0 0% 96%;
+    --accent-foreground: 0 0% 9%;
+
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 100%;
+
+    --success: 142 71% 45%;
+    --success-foreground: 0 0% 100%;
+
+    --warning: 38 92% 50%;
+    --warning-foreground: 0 0% 100%;
+
+    --border: 0 0% 90%;
+    --input: 0 0% 90%;
+    --ring: 160 84% 39%;
+
+    --radius: 0.5rem;
+
+    --sidebar-background: 0 0% 98%;
+    --sidebar-foreground: 0 0% 25%;
+    --sidebar-primary: 160 84% 39%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 0 0% 95%;
+    --sidebar-accent-foreground: 0 0% 9%;
+    --sidebar-border: 0 0% 91%;
+    --sidebar-ring: 160 84% 39%;
+
+    /* Premium Modal System Tokens */
+    --color-background-primary: hsl(var(--background));
+    --color-border-tertiary: hsl(var(--border) / 0.5);
+    --color-border-secondary: hsl(var(--border));
+    --color-text-primary: hsl(var(--foreground));
+    --color-text-secondary: hsl(var(--muted-foreground));
+  }
+
+  .dark {
+    --background: 0 0% 0%;
+    --foreground: 0 0% 93%;
+    --card: 0 0% 4%;
+    --card-foreground: 0 0% 93%;
+    --popover: 0 0% 4%;
+    --popover-foreground: 0 0% 93%;
+    --primary: 160 84% 45%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 0 0% 9%;
+    --secondary-foreground: 0 0% 93%;
+    --muted: 0 0% 9%;
+    --muted-foreground: 0 0% 63%;
+    --accent: 0 0% 9%;
+    --accent-foreground: 0 0% 93%;
+    --destructive: 0 62% 30%;
+    --destructive-foreground: 0 0% 98%;
+    --success: 142 60% 35%;
+    --success-foreground: 0 0% 100%;
+
+    --warning: 38 85% 42%;
+    --warning-foreground: 0 0% 100%;
+
+    --border: 0 0% 14%;
+    --input: 0 0% 14%;
+    --ring: 160 84% 45%;
+    --sidebar-background: 0 0% 2%;
+    --sidebar-foreground: 0 0% 75%;
+    --sidebar-primary: 160 84% 45%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 0 0% 9%;
+    --sidebar-accent-foreground: 0 0% 95%;
+    --sidebar-border: 0 0% 12%;
+    --sidebar-ring: 160 84% 45%;
+
+    /* Premium Modal System Tokens */
+    --color-background-primary: hsl(var(--card));
+    --color-border-tertiary: hsl(var(--border) / 0.3);
+    --color-border-secondary: hsl(var(--border));
+    --color-text-primary: hsl(var(--foreground));
+    --color-text-secondary: hsl(var(--muted-foreground));
+  }
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+  
+  * {
+    @apply border-border;
+  }
+
+  /* Remove focus ring on mouse click , keep it for keyboard navigation */
+  *:focus:not(:focus-visible) {
+    outline: none !important;
+    box-shadow: none !important;
+  }
+
+  body {
+    @apply bg-background font-sans text-foreground antialiased;
+  }
+
+
+  /* Safety reset for Radix UI pointer-events lock */
+  body[style*="pointer-events: none"]:not(:has([data-radix-portal], [role="dialog"], [role="alertdialog"])) {
+    pointer-events: auto !important;
+  }
+}
+
+@layer utilities {
+  .noise {
+    position: relative;
+  }
+
+  .glass-card-premium {
+    @apply border border-white/10 bg-white/[0.03] backdrop-blur-xl shadow-[0_8px_32px_0_rgba(0,0,0,0.37)];
+  }
+
+  .neon-glow {
+    @apply shadow-[0_0_20px_hsl(var(--primary) / 0.3)];
+  }
+
+  .text-gradient {
+    @apply bg-clip-text text-transparent bg-gradient-to-br from-white via-white to-white/40;
+  }
+
+  .text-gradient-primary {
+    @apply bg-clip-text text-transparent bg-gradient-to-br from-primary via-primary to-primary/60;
+  }
+
+  .glass-pill {
+    @apply rounded-full border border-white/10 bg-white/5 px-4 py-1.5 text-xs font-semibold backdrop-blur-md;
+  }
+
+  .animate-marquee {
+    animation: marquee 30s linear infinite;
+  }
+
+  @keyframes marquee {
+    0% { transform: translateX(0); }
+    100% { transform: translateX(-50%); }
+  }
+
+  .bento-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    grid-auto-rows: minmax(100px, auto);
+    gap: 1.5rem;
+  }
+
+  .border-beam {
+    @apply relative overflow-hidden;
+  }
+
+  .border-beam::before {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    background: conic-gradient(from 0deg, transparent, var(--primary), transparent);
+    animation: beam 4s linear infinite;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-clip: content-box, border-box;
+    mask-composite: exclude;
+    padding: 1px;
+    pointer-events: none;
+  }
+
+  @keyframes beam {
+    0% { transform: rotate(0deg); }
+    100% { transform: rotate(360deg); }
+  }
+
+  .font-display {
+    font-family: var(--font-geist-sans), system-ui, sans-serif;
+  }
+  
+  .text-stroke {
+    -webkit-text-stroke: 1.5px currentColor;
+    -webkit-text-fill-color: transparent;
+  }
+  
+  .no-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .marquee {
+    animation: marquee 25s linear infinite;
+  }
+
+  @keyframes marquee {
+    0% { transform: translateX(0); }
+    100% { transform: translateX(-50%); }
+  }
+
+  .marquee-reverse {
+    animation: marquee-reverse 25s linear infinite;
+  }
+
+  @keyframes marquee-reverse {
+    0% { transform: translateX(-50%); }
+    100% { transform: translateX(0); }
+  }
+  
+  .line-reveal {
+    clip-path: inset(0 100% 0 0);
+    animation: line-reveal 0.8s cubic-bezier(0.77, 0, 0.175, 1) forwards;
+  }
+  
+  @keyframes line-reveal {
+    to { clip-path: inset(0 0 0 0); }
+  }
+  
+  .hover-lift {
+    transition: transform 0.4s cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+  
+  .hover-lift:hover {
+    transform: translateY(-4px);
+  }
+  
+  .letter-spin {
+    display: inline-block;
+    transition: transform 0.6s cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+  
+  .letter-spin:hover {
+    transform: rotateY(360deg);
+  }
+  
+  .animate-char-in {
+    animation: char-in 0.5s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    opacity: 0;
+    filter: blur(40px);
+    transform: translateY(100%);
+  }
+  
+  @keyframes char-in {
+    0% {
+      opacity: 0;
+      filter: blur(40px);
+      transform: translateY(100%);
+    }
+    100% {
+      opacity: 1;
+      filter: blur(0);
+      transform: translateY(0);
+    }
+  }
+
+  .noise-overlay {
+    position: relative;
+  }
+  
+  .border-sketch {
+    border: 1px solid transparent;
+    background:
+      linear-gradient(hsl(var(--background)), hsl(var(--background))) padding-box,
+      linear-gradient(135deg, hsl(var(--foreground)) 25%, transparent 25%, transparent 50%, hsl(var(--foreground)) 50%, hsl(var(--foreground)) 75%, transparent 75%) border-box;
+    background-size: 100% 100%, 8px 8px;
+  }
+
+}
+
+@keyframes focus-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 3px hsl(var(--primary) / 0.5), 0 0 15px hsl(var(--primary) / 0.4);
+  }
+  50% {
+    box-shadow: 0 0 0 5px hsl(var(--primary) / 0.25), 0 0 20px hsl(var(--primary) / 0.2);
+  }
+}
+
+.focus-ring-pulse:focus {
+  outline: none !important;
+}
+
+.focus-ring-pulse:focus-visible {
+  outline: none !important;
+  box-shadow: 0 0 0 3px hsl(var(--primary) / 0.5), 0 0 15px hsl(var(--primary) / 0.4) !important;
+  animation: focus-pulse 2s ease-in-out infinite;
+}
+
+.focus-ring-pulse-active {
+  box-shadow: 0 0 0 3px hsl(var(--primary) / 0.5), 0 0 15px hsl(var(--primary) / 0.4) !important;
+  animation: focus-pulse 2s ease-in-out infinite;
+}
+
+@keyframes shimmer {
+  0% { transform: translateX(-150%); }
+  100% { transform: translateX(250%); }
+}
+
+.animate-shimmer {
+  animation: shimmer 1.6s linear infinite;
+}
+
+/* Force white background for auth pages */
+html[class*='login'],
+html[class*='signup'],
+body[data-page='auth'] {
+  background-color: #ffffff !important;
+}
+
+/* Override min-h-screen flex on auth pages */
+div[class*='min-h-screen'][class*='flex'] {
+  background-color: transparent !important;
+}
+
+/* Custom Scrollbar for Code Viewer */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 10px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.custom-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.05) transparent;
+}
+
+/* The short fade when a visitor changes which way of running Symplax they are looking at.
+   Skipped for people who ask for less motion. */
+@media (prefers-reduced-motion: no-preference) {
+  .mode-in {
+    animation: mode-in 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  @keyframes mode-in {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: none; }
+  }
+}
+
+/* The little scenes in "How it starts": their lines appear one after another once the section scrolls into view.
+   Without JavaScript, or with less motion asked for, every line is simply there. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-phase='armed'] .step-line {
+    opacity: 0;
+  }
+  [data-phase='live'] .step-line {
+    animation: step-line 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation-delay: calc(var(--i, 0) * 0.3s + 0.15s);
+  }
+  @keyframes step-line {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: none; }
+  }
+}
+
+/* The landing page's scroll effect measures where each section is against the window. framer-motion wants the
+   window's own element positioned for that (it warns in development otherwise), and a positioned <html> changes
+   nothing else: absolute things with no positioned ancestor are placed against the same box as before. */
+html {
+  position: relative;
+}
+
+/*
+ * How each section moves with the scroll. A ScrollStage hands its contents three CSS variables: --r (+1 below the
+ * middle of the window, 0 in the middle, -1 above), --a (how far from the middle, 0 to 1) and --v (the page's scroll
+ * speed, -1 to 1). Every section uses them differently, so they do not all do the same thing. --k softens the lot on
+ * a phone. Nothing here applies for people who asked for less motion, and without the variables nothing moves.
+ */
+:root { --k: 1; }
+@media (max-width: 767px) { :root { --k: 0.4; } }
+
+@media (prefers-reduced-motion: no-preference) {
+  /* A heading slides against the panel under it, so the two sit at different depths. */
+  .parallax-heading { transform: translate3d(0, calc(var(--r, 0) * var(--k) * -30px), 0); }
+
+  /* Features: the whole panel turns like a page about its left edge. */
+  .fx-page {
+    transform-origin: 0% 50%;
+    transform: perspective(1600px) rotateY(calc((var(--r, 0) * -16deg + var(--v, 0) * -4deg) * var(--k))) translate3d(0, calc(var(--r, 0) * var(--k) * 22px), 0);
+    opacity: calc(1 - var(--r, 0) * 0.35);
+  }
+
+  /* Databases and apps: the panel opens like a laptop lid, hinged along its top. */
+  .fx-lid {
+    transform-origin: 50% 0%;
+    transform: perspective(1400px) rotateX(calc((var(--r, 0) * 30deg + var(--v, 0) * 4deg) * var(--k)));
+    opacity: calc(1 - var(--r, 0) * 0.4);
+  }
+
+  /* Moving over: the three cards fan out of the middle one (--fan is -1, 0 or 1). */
+  .fx-fan {
+    transform-origin: 50% 130%;
+    transform: translate3d(0, calc(var(--r, 0) * var(--k) * 36px), 0) rotate(calc((var(--r, 0) * 7deg + var(--v, 0) * 3deg) * var(--fan, 0) * var(--k)));
+  }
+
+  /* Security: pushed toward you, and bigger as it goes past. */
+  .fx-dolly {
+    transform: scale(calc(1 - var(--r, 0) * 0.1 * var(--k))) translate3d(0, calc(var(--r, 0) * var(--k) * 18px), 0) skewY(calc(var(--v, 0) * -0.8deg * var(--k)));
+    opacity: calc(1 - var(--r, 0) * 0.4);
+  }
+
+  /* Developers: the two halves slide in from either side and meet, then move apart again. */
+  .fx-from-left {
+    transform: perspective(1500px) translate3d(calc(var(--a, 0) * var(--k) * -70px), 0, 0) rotateY(calc((var(--a, 0) * 10deg + var(--v, 0) * 2deg) * var(--k)));
+  }
+  .fx-from-right {
+    transform: perspective(1500px) translate3d(calc(var(--a, 0) * var(--k) * 70px), 0, 0) rotateY(calc((var(--a, 0) * -10deg + var(--v, 0) * -2deg) * var(--k)));
+  }
+
+  /* The questions: each row hinges at its top like a flip board, one after another (--i is the row). */
+  .fx-flip {
+    transform-origin: 50% 0%;
+    transform: perspective(900px) rotateX(calc((var(--r, 0) * (28deg + var(--i, 0) * 6deg) + var(--v, 0) * 3deg) * var(--k)));
+    opacity: calc(1 - var(--a, 0) * 0.4);
+  }
+
+  /* The last call to action: the panel rises and settles, and the globe inside rises faster. */
+  .fx-rise {
+    transform: translate3d(0, calc(var(--r, 0) * var(--k) * 70px), 0) scale(calc(1 - var(--r, 0) * 0.07 * var(--k)));
+    opacity: calc(1 - var(--r, 0) * 0.4);
+  }
+  .fx-globe { transform: translate3d(0, calc(var(--r, 0) * var(--k) * -150px), 0); }
+
+  /* Inside the pinned steps, a card's layers sit at different depths: --o is that card's place in the stack. */
+  .depth-back { transform: translate3d(calc(var(--o, 0) * 12px), calc(var(--o, 0) * -16px), 0); }
+  .depth-mid { transform: translate3d(calc(var(--o, 0) * -26px), calc(var(--o, 0) * 32px), 0); }
+}
+
+/* Buddy settling onto the edge of the prompt that asks which way in fits. */
+@media (prefers-reduced-motion: no-preference) {
+  .buddy-peek { animation: buddy-peek 0.6s 0.25s cubic-bezier(0.22, 1, 0.36, 1) both; }
+  @keyframes buddy-peek {
+    from { opacity: 0; transform: translateY(18px); }
+    to { opacity: 1; transform: none; }
+  }
+}
+
+/* The zipper that opens the next way in (zipper.ts). The old page is the top layer, cut open by a V that travels
+   down the middle; the new page is the live layer underneath. Both layers are plain, with no fade or blend, and the
+   zipper itself (its own named layer) sits on top. Only while the class is on <html>. */
+html.zipping::view-transition-group(root),
+html.zipping::view-transition-image-pair(root),
+html.zipping::view-transition-group(zipper),
+html.zipping::view-transition-image-pair(zipper),
+html.zipping::view-transition-old(zipper),
+html.zipping::view-transition-new(zipper) {
+  animation: none;
+}
+html.zipping::view-transition-old(root) {
+  animation: none;
+  mix-blend-mode: normal;
+  z-index: 2;
+}
+html.zipping::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+  z-index: 1;
+}

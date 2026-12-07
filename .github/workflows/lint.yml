@@ -1,0 +1,68 @@
+name: Lint
+
+# Runs on every push and pull request, including ones that only touch the
+# frontend. The backend deploy workflow is path-filtered to server/**, so a
+# frontend-only change like the one that deleted the volumes UI never ran a
+# single check before this existed.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unused-imports:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - run: npm ci
+
+      # Deliberately this one rule, not the full lint. A complete eslint run
+      # still reports hundreds of pre-existing errors from other rules, so
+      # making it blocking today would simply fail every build and the gate
+      # would be removed again within a week.
+      #
+      # This catches the specific failure that prompted it: on 26 June a tab
+      # refactor dropped <VolumesManager /> and left its import behind, so
+      # persistent volumes disappeared from the dashboard for three months
+      # while the schema, API and agent all carried on working. Nothing
+      # failed and nothing warned.
+      #
+      # Widen this to the full config as the rest is cleaned up.
+      - name: No unused imports
+        run: npm run lint:imports
+
+      # Type errors are already caught by the Vercel build, but only after a
+      # merge. Cheap to catch here instead.
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+  # The public copy is this tree without the hosted-only code. A change that reaches into that code from
+  # a shared file, or lets a stand-in drift from the real thing, shows up here and not in a release.
+  # In the public repository itself there is nothing left to strip, so the checks above are enough there.
+  public-copy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Strip the hosted-only code and type-check what is left
+        run: |
+          set -euo pipefail
+          [ -d selfhost/cloud-stubs ] || { echo "already the public copy"; exit 0; }
+          bash selfhost/strip-cloud.sh .
+          npm ci
+          npx tsc --noEmit
+          cd server
+          npm ci
+          npx prisma generate
+          npx tsc --noEmit

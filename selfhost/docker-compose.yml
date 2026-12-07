@@ -1,0 +1,64 @@
+# A self-hosted Symplax: the database, the API and the dashboard.
+#
+# install.sh writes .env next to this file and starts it. Both services listen
+# on 127.0.0.1 only; the server's own nginx (the same one that serves the apps
+# deployed here) puts the dashboard on its address with a certificate, and sends
+# /api and /socket.io to the API.
+name: symplax
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: symplax
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set by install.sh}
+      POSTGRES_DB: symplax
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U symplax -d symplax"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    image: ${SYMPLAX_API_IMAGE:-ghcr.io/symplax/symplax-api:latest}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://symplax:${POSTGRES_PASSWORD}@postgres:5432/symplax
+      SYMPLAX_MODE: selfhosted
+      NODE_ENV: production
+      PORT: "3001"
+    ports:
+      - "127.0.0.1:3001:3001"
+    volumes:
+      # "Connect this server": the key install.sh made for reaching this host.
+      - ./host_key:/run/symplax/host_key:ro
+      # Read by "Symplax backup": the keys in it are what a new server needs to become this one.
+      - ./.env:/run/symplax/env:ro
+      # The copies of itself Symplax keeps on this server (the last seven).
+      - instance_backups:/var/lib/symplax/instance-backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+    stop_grace_period: 40s
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  web:
+    image: ${SYMPLAX_WEB_IMAGE:-ghcr.io/symplax/symplax-web:latest}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - api
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  postgres_data:
+  instance_backups:

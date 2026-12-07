@@ -1,0 +1,1246 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                       String                     @id @default(cuid())
+  email                    String                     @unique
+  password                 String
+  name                     String
+  avatar                   String?
+  createdAt                DateTime                   @default(now())
+  updatedAt                DateTime                   @updatedAt
+  passwordChangedAt        DateTime?
+  passwordStrength         Int                        @default(0)
+  /// Railway API token, encrypted at rest, for importing a Railway project.
+  ///
+  /// A personal token that reads every project on the account, so it is stored
+  /// the same way SSH credentials are and is never returned by any endpoint.
+  /// Only the account label below is shown back, so someone can tell which
+  /// Railway account is connected without the token leaving the server.
+  railwayToken             String?
+  railwayAccountLabel      String?
+  railwayConnectedAt       DateTime?
+  /// The same arrangement for DigitalOcean: a personal access token, encrypted
+  /// at rest, never returned by any endpoint, with only a label shown back so
+  /// someone can tell which account is connected.
+  digitalOceanToken        String?
+  digitalOceanAccountLabel String?
+  digitalOceanConnectedAt  DateTime?
+  /// And for Vercel. Worth noting Vercel has no read-only token: every scope
+  /// is read and write, so this one could in principle delete a project. It
+  /// is only ever read from, and the connect screen says to delete it after.
+  vercelToken              String?
+  vercelAccountLabel       String?
+  vercelConnectedAt        DateTime?
+  githubAccessToken        String?
+  githubAvatar             String?
+  /// The connected GitHub account id. Deliberately NOT unique.
+  ///
+  /// It used to be, which meant one GitHub account could be connected to
+  /// exactly one Symplax account. That conflated two separate things: who you
+  /// log in as, and which GitHub a Symplax account may deploy from. Someone
+  /// running two Symplax accounts against their own single GitHub - their own,
+  /// and one set up for a client - was simply refused.
+  ///
+  /// Login identity is githubIsLogin below. This column now only means "which
+  /// GitHub is connected here", and several accounts may name the same one.
+  githubId                 String?
+  /// True only for the account that GitHub sign-in resolves to.
+  ///
+  /// Set when an account is created through GitHub, never by connecting an
+  /// already-connected GitHub to a second account. Without it, sign-in would
+  /// run findFirst over a non-unique githubId and log you into whichever row
+  /// came back first.
+  githubIsLogin            Boolean                    @default(false)
+  githubUsername           String?
+  githubInstallations      GitHubInstallation[]
+  githubRepoInstallations  GitHubRepoInstallation[]
+  githubInstallationAccess GitHubInstallationAccess[]
+  flwCustomerEmail         String?
+  plan                     String                     @default("FREE")
+  subscriptionEndsAt       DateTime?
+  subscriptionId           String?
+  subscriptionStatus       String?
+  currency                 String                     @default("USD")
+  // How `currency` above was arrived at, because the four ways of learning it
+  // are not equally trustworthy and a weaker signal must never overwrite a
+  // stronger one. Ranked in currency.service.ts: ip < timezone < user <
+  // payment. IP is the weakest by a wide margin and cannot be fixed - Starlink
+  // registers every terminal to a US entity regardless of where the dish is,
+  // so a Nigerian on Starlink geolocates as American in every database there
+  // is. Payment is the only signal that is evidence rather than inference.
+  currencySource           String                     @default("ip")
+  notificationPrefs        Json?
+  isAdmin                  Boolean                    @default(false)
+  mustChangePassword       Boolean                    @default(false)
+  emailVerified            Boolean                    @default(false)
+  graceEmail1SentAt        DateTime?
+  graceEmail3SentAt        DateTime?
+  // Pre-expiry renewal reminder. Both grace emails above fire *after* access has
+  // already lapsed, which is fine when a card renews itself and useless when the
+  // customer has to act, as with naira plans, which are one-time payments.
+  // Cleared on each successful payment so the next cycle
+  // reminds again.
+  renewalReminderSentAt    DateTime?
+  lockedAt                 DateTime?
+  // One-time post-verification question: does this user already have a VPS?
+  // null = not answered yet, true/false = their answer. hasSeenOnboarding
+  // gates the modal so it never shows twice, independent of what they answered.
+  hasVps                   Boolean?
+  hasSeenOnboarding        Boolean                    @default(false)
+  // PAYG wallet - funds hourly compute billing on Hetzner-backed VpsInstances
+  // (see payg-billing.service.ts). walletCurrency is locked in on first
+  // top-up and never changed after, deliberately independent of `currency`
+  // above (which is a mutable display/detection field other code freely
+  // overwrites) - a wallet read in the wrong currency is a real-money bug.
+  walletBalance            Decimal                    @default(0) @db.Decimal(14, 4)
+  walletCurrency           String?
+  lowBalanceNotifiedAt     DateTime?
+  /// The person's own Anthropic key for the dashboard Agent, encrypted. Symplax pays for no model.
+  anthropicApiKey          String?
+  /// Last four characters, so Settings can say which key is saved without decrypting it.
+  anthropicKeyHint         String?
+  assistantChats           AssistantChat[]
+  auditLogs                AuditLog[]
+  billingRecords           BillingRecord[]
+  triggeredExecutions      DeploymentExecution[]
+  databases                Database[]
+  deployments              Deployment[]
+  notifications            Notification[]
+  otps                     Otp[]
+  passwordResets           PasswordReset[]
+  triggeredActions         ServerAction[]
+  servers                  Server[]
+  sessions                 Session[]
+  sshKeys                  SshKey[]
+  teamMemberships          TeamMember[]
+  ownedTeams               Team[]                     @relation("TeamOwner")
+  verifications            Verification[]
+  vpsInstances             VpsInstance[]
+  walletTransactions       WalletTransaction[]
+  consoleSessions          ConsoleSession[]
+  apiKeys                  ApiKey[]
+
+  @@index([githubId])
+  @@map("users")
+}
+
+model Session {
+  id         String   @id @default(cuid())
+  userId     String
+  token      String   @unique
+  ua         String?
+  ip         String?
+  lastSeenAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+// A single GitHub App install - a user can have several (personal account +
+// any number of orgs), each with its own set of granted repos. Replaces the
+// old flat githubInstallationId/Token/Expiry fields on User, which could only
+// ever hold one install and silently overwrote it on a second one.
+model GitHubInstallation {
+  id             String                     @id @default(cuid())
+  userId         String
+  installationId String                     @unique
+  // Populated at connect-time via GitHubAppService.getInstallationInfo - the
+  // github.com login this installation lives on (a personal account or an
+  // org), purely for display (e.g. distinguishing multiple installations in
+  // the "Adjust GitHub App permissions" picker).
+  accountLogin   String?
+  accountType    String? // "User" | "Organization"
+  token          String?
+  tokenExpiresAt DateTime?
+  createdAt      DateTime                   @default(now())
+  user           User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  access         GitHubInstallationAccess[]
+
+  @@index([userId])
+  @@map("github_installations")
+}
+
+// Cache of which installation actually granted access to a given repo,
+// populated whenever GET /github/repos aggregates across a user's
+// installations. Every per-repo action (branches, contents, webhook
+// setup) needs to know which installation's token to mint - without this,
+// resolving that would mean probing every installation per request.
+model GitHubRepoInstallation {
+  id             String   @id @default(cuid())
+  userId         String
+  repoFullName   String
+  installationId String
+  updatedAt      DateTime @updatedAt
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, repoFullName])
+  @@index([userId])
+  @@map("github_repo_installations")
+}
+
+model SshKey {
+  id         String   @id @default(cuid())
+  name       String
+  publicKey  String
+  userId     String
+  createdAt  DateTime @default(now())
+  isManaged  Boolean  @default(false)
+  privateKey String?
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("ssh_keys")
+}
+
+model Server {
+  id                    String           @id @default(cuid())
+  name                  String
+  ipAddress             String
+  port                  Int              @default(22)
+  username              String           @default("root")
+  status                String           @default("connecting")
+  publicKey             String?
+  privateKey            String?
+  os                    String?
+  cpuCores              Int?
+  memoryMb              Int?
+  diskGb                Int?
+  createdAt             DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
+  lastSeen              DateTime?
+  userId                String
+  password              String?
+  teamId                String?
+  agentSecret           String?
+  /// Last time this server's agent reached us and was turned away because its
+  /// secret did not match.
+  ///
+  /// The difference between "I cannot hear you" and "I can hear you but I do
+  /// not believe you" is the whole diagnosis, and without this the second
+  /// looks exactly like the first. A rotation that failed to reach the box
+  /// presents as a healthy, running, completely silent server, and the
+  /// dashboard said "unreachable" while the agent was talking to us every ten
+  /// seconds.
+  agentAuthFailedAt     DateTime?
+  agentVersion          String?
+  lastAgentUpdateAt     DateTime?
+  lastAgentUpdateStatus String?
+  // Rescue-mode recovery for Contabo-provisioned servers - see
+  // vps-recovery.service.ts. Lives here rather than on VpsInstance because
+  // this is server health/lifecycle, not the purchase/billing lifecycle
+  // VpsInstance.status tracks. null = no recovery has ever run.
+  recoveryStatus        String? // triggering_rescue | waiting_for_rescue | applying_fixes | rebooting | verifying | succeeded | failed
+  recoveryStartedAt     DateTime? // wall-clock anchor for the stale-recovery sweeper
+  recoveryError         String?
+  recoveryLog           Json? // [{ at, step, detail }] - bounded, never contains credentials
+  backups               Backup[]
+  databaseBackups       DatabaseBackup[]
+  databases             Database[]
+  deployments           Deployment[]
+  projects              Project[]
+  actions               ServerAction[]
+  metrics               ServerMetric[]
+  team                  Team?            @relation(fields: [teamId], references: [id])
+  user                  User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vpsInstance           VpsInstance?
+  consoleSessions       ConsoleSession[]
+
+  @@index([userId])
+  @@index([teamId])
+  @@index([recoveryStatus])
+  @@map("servers")
+}
+
+// A VPS purchased through Symplax from a hosting provider (Contabo today),
+// as opposed to a BYO server the user connects with their own credentials.
+// Tracks the provider-side instance and its own recurring
+// subscription, kept separate from the user's SaaS plan subscription
+// (User.subscriptionId) since provider cost changes shouldn't require
+// renegotiating FREE/PRO/TEAM pricing.
+model VpsInstance {
+  id                   String              @id @default(cuid())
+  userId               String
+  serverId             String?             @unique
+  tier                 String
+  provider             String              @default("contabo")
+  providerInstanceId   String?
+  providerProductId    String
+  region               String
+  status               String              @default("pending_payment") // pending_payment | provisioning | provisioning_retry_scheduled | active | failed | cancelled | pausing | paused | resuming | deprovisioning | deprovisioned_unpaid
+  failureReason        String?
+  costEur              Float?
+  // Auto-retry bookkeeping for provisionVpsInstance - a failed attempt
+  // schedules a retry (status: provisioning_retry_scheduled, nextRetryAt set)
+  // instead of immediately giving up, up to PROVISIONING_MAX_RETRIES times.
+  // A cron sweep (vps-retry-scheduler.service.ts) picks up due rows since an
+  // in-process setTimeout wouldn't survive a server restart mid-wait.
+  provisioningAttempts Int                 @default(0)
+  nextRetryAt          DateTime?
+  // Full raw response Contabo returns from createInstance/getInstance - kept
+  // verbatim (not just the fields we currently read) so nothing is lost if
+  // support ever needs a detail we didn't think to pull out at build time.
+  providerRawData      Json?
+  priceNgn             Float
+  // Customer-chosen at checkout - server name and root password, set before
+  // payment so provisioning uses exactly what they picked instead of a
+  // silently auto-generated one. rootPassword is encrypted the moment it's
+  // submitted at /vps/initialize, same as it always was, just set earlier.
+  customName           String?
+  rootPassword         String?
+  // Chosen at checkout - bundles a Pro- or Team-equivalent management fee
+  // into this instance's own subscription instead of a separate BYO Pro/Team
+  // plan (see getEffectivePlan). Nullable and never defaulted: rows created
+  // before this existed never paid for a separate management tier under the
+  // old all-inclusive-markup model, so they shouldn't silently read as "pro".
+  managementLevel      String?
+  subscriptionId       String?
+  subscriptionStatus   String?
+  subscriptionEndsAt   DateTime?
+  // PAYG billing (payg-billing.service.ts) - completely separate from the
+  // subscriptionId/subscriptionStatus/subscriptionEndsAt trio above, which
+  // stays exclusively about the management fee. Compute is paid for out of
+  // User.walletBalance, never a payment provider directly. hourlyRate/billingCurrency
+  // are snapshotted at purchase so a later tier-price change never silently
+  // reprices an already-running instance. lastBilledAt is the atomic-claim
+  // optimistic-concurrency token for the hourly cron, not just a timestamp -
+  // see debitWalletForHours. pauseNotifiedAt (not pausedAt) anchors the 7-day
+  // deprovision sweep, so an extended outage during which nothing could be
+  // notified doesn't cross that deadline having warned no one.
+  // deletionWarnedDaysLeft is the last "deleted in N days" reminder sent for
+  // the current pause (3, then 1), null when none; cleared on pause and resume.
+  billingMode          String              @default("monthly")
+  hourlyRate           Decimal?            @db.Decimal(12, 6)
+  billingCurrency      String?
+  lastBilledAt         DateTime?
+  pausedAt             DateTime?
+  pauseNotifiedAt      DateTime?
+  deletionWarnedDaysLeft Int?
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+  user                 User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  server               Server?             @relation(fields: [serverId], references: [id], onDelete: SetNull)
+  walletTransactions   WalletTransaction[]
+
+  @@index([userId])
+  @@index([billingMode, status])
+  @@map("vps_instances")
+}
+
+model ServerMetric {
+  id           String   @id @default(cuid())
+  serverId     String
+  cpuUsage     Float
+  memoryUsage  Float
+  diskUsage    Float
+  networkIn    Float?
+  networkOut   Float?
+  timestamp    DateTime @default(now())
+  dockerData   Json?
+  agentVersion String?
+  server       Server   @relation(fields: [serverId], references: [id], onDelete: Cascade)
+
+  @@index([serverId, timestamp])
+  @@map("server_metrics")
+}
+
+model Deployment {
+  id                     String                   @id @default(cuid())
+  name                   String
+  // Nullable since marketplace installs have no repository - they deploy a
+  // published image straight from a public registry. Every git-backed
+  // deployment still sets it, and triggerDeployment refuses without it.
+  gitUrl                 String?
+  branch                 String                   @default("main")
+  framework              String?
+  buildCommand           String?
+  startCommand           String?
+  /// Variables this app needs during `docker build`, by name.
+  ///
+  /// Until now that was decided purely by name prefix: NEXT_PUBLIC_, VITE_ and
+  /// the rest reach the build, everything else does not. That guess is right
+  /// for the frameworks it was written for and wrong for anything else, and it
+  /// cannot be corrected from the dashboard at all.
+  ///
+  /// These are declared rather than guessed. An import fills them in from what
+  /// the source platform already stated, and the Variables tab lets anyone set
+  /// them for an app built here.
+  buildTimeKeys          String[]                 @default([])
+  // What the builder actually used on the last successful build - the
+  // auto-detected command when buildCommand/startCommand are empty, or the
+  // override itself when set. Read-only, reported back by the builder so
+  // the Settings tab can show real values instead of generic placeholders.
+  detectedBuildCommand   String?
+  detectedStartCommand   String?
+  envVars                Json?
+  status                 String                   @default("pending")
+  /// The canonical address: the custom domain when one is set, otherwise the
+  /// free subdomain. Most code wants this one.
+  domain                 String?
+  /// The free *.symplax.app address, kept for the whole life of the app.
+  ///
+  /// Separate from `domain` because setting a custom domain overwrote it,
+  /// which destroyed the only address guaranteed to work. A custom domain's
+  /// DNS usually still points elsewhere at the moment it is saved, so the app
+  /// was left with no reachable address and no certificate on either name.
+  /// nginx serves both now.
+  subdomain              String?
+  /// Whether the custom domain's other half (www.example.com for
+  /// example.com, or the reverse) answers too and redirects to it.
+  redirectWww            Boolean                  @default(true)
+  port                   Int?
+  /// An app that serves no website: a bot, a queue consumer, a scheduler. It
+  /// has no port, no domain and no HTTP health check; healthy means it keeps
+  /// running. Chosen when the app is created. See deploy_background in the agent.
+  background             Boolean                  @default(false)
+  createdAt              DateTime                 @default(now())
+  updatedAt              DateTime                 @updatedAt
+  deployedAt             DateTime?
+  userId                 String
+  serverId               String
+  publicPort             Int?
+  adoptionData           Json?
+  externalOrigin         Boolean                  @default(false)
+  lastCommitSha          String?
+  lastImageUri           String?
+  rootPath               String?
+  /// Where the Dockerfile is, when that is not inside `rootPath`.
+  ///
+  /// Repository-root relative and independent of `rootPath`, which is the
+  /// build context. Docker has always kept the two apart; Symplax conflated
+  /// them, so a monorepo Dockerfile under frontend/ that copies from
+  /// backend/shared could not be built at all: pointing rootPath at frontend/
+  /// to find the Dockerfile also shrank the context to frontend/.
+  ///
+  /// Null means the usual case, a Dockerfile at the root of the context.
+  dockerfilePath         String?
+  backupImageTag         String?
+  conversionError        String?
+  conversionState        String?
+  isConversionLocked     Boolean                  @default(false)
+  isManaged              Boolean                  @default(true)
+  originType             String                   @default("native")
+  // Marketplace installs only: which catalog entry this came from, and the
+  // image tag currently running.
+  marketplaceApp         String?
+  marketplaceVersion     String?
+  // The exact image this deployment is actually running, as
+  // `repo@sha256:…`, reported by the agent after `docker pull`.
+  //
+  // The tag above cannot answer "is there an update", and that was the
+  // original plan's flaw. Catalog tags are floating majors - ghost:5,
+  // n8n:1 - so the stored tag and the catalog tag are the same string
+  // forever while the image behind them is rebuilt every few weeks. A
+  // comparison of the two is true by definition and would never show a
+  // badge. The digest is the only thing that actually moves.
+  //
+  // Null for anything deployed by an agent older than 2.1.21, which does
+  // not report it. Update detection is skipped for those rather than
+  // guessed at: claiming "up to date" without evidence is the failure
+  // this replaces.
+  imageDigest            String?
+  // The managed database provisioned for this app, when its catalog entry
+  // needed one. Without it the connection between the two existed only in a
+  // naming convention, which broke on rename and left three features guessing:
+  // the Backups tab could not say what else needed backing up, the overview
+  // could not link to it, and reconciliation could not restore the connection
+  // credentials if someone deleted them. SetNull rather than Cascade - deleting
+  // the database should not delete the app that was using it.
+  linkedDatabaseId       String?
+  linkedDatabase         Database?                @relation("DeploymentDatabase", fields: [linkedDatabaseId], references: [id], onDelete: SetNull)
+  /// Every database this app uses. linkedDatabaseId above stays the primary one.
+  databaseLinks          DeploymentDatabaseLink[]
+  originalContainerName  String?
+  activeExecutionId      String?
+  volumes                Json?
+  autoBackupBeforeDeploy Boolean                  @default(false)
+  backupRetentionDays    Int                      @default(30)
+  backupSchedule         String                   @default("off")
+  lastBackupAt           DateTime?
+  sslEnabled             Boolean                  @default(false)
+  /// When a certificate was last attempted, successful or not. The retry
+  /// sweep backs off on this rather than asking Let's Encrypt the same
+  /// failing question every few minutes and burning the rate limit.
+  sslLastAttemptAt       DateTime?
+  sslExpiresAt           DateTime?
+  sslIssuedAt            DateTime?
+  /// When the custom domain was last set or changed. For the first hour the
+  /// sweep looks every minute, because someone is usually watching.
+  domainSetAt            DateTime?
+  /// Why the last certificate request for the domain failed, shown on the
+  /// Domains card. Cleared on success and when the domain changes.
+  sslLastError           String?
+  /// Since when the domain has pointed here without serving HTTPS. Cleared the
+  /// moment either stops being true, so a passing blip never adds up to an alert.
+  sslStuckSince          DateTime?
+  sslStuckAlertedAt      DateTime?
+  sslExpiryAlertedAt     DateTime?
+  healthCheckPath        String?                  @default("/")
+  healthCheckStatus      Int?                     @default(200)
+  // How long the agent waits for this app to become healthy on deploy. Null
+  // means the agent's own default. Set from the catalog for apps that run
+  // database migrations on first boot and legitimately need minutes, not the
+  // 60 seconds that suits a typical web app.
+  healthTimeoutSeconds   Int?
+  autoDeploy             Boolean                  @default(true)
+  webhookId              Int?
+  webhookSecret          String?
+  /// What the last check of the auto-deploy hook found: ok, no_access or error.
+  /// See services/webhook-health.service.ts.
+  webhookState           String?
+  /// Why auto-deploy cannot work, in words for the CI/CD tab. Null when it can.
+  webhookProblem         String?
+  webhookCheckedAt       DateTime?
+  lastTriggerSource      String?                  @default("manual")
+  deployHookSecret       String?
+  watchPaths             Json?
+  ignoredPaths           Json?
+  slackWebhook           String?
+  discordWebhook         String?
+  emailNotifications     Boolean                  @default(true)
+  concurrentBuilds       String                   @default("queue")
+  deployTimeout          Int                      @default(1800)
+  deployOnPr             Boolean                  @default(false)
+  releaseCommand         String?
+  backups                Backup[]
+  executions             DeploymentExecution[]
+  history                DeploymentHistory[]
+  cronJobs               CronJob[]
+  workers                AppWorker[]
+  server                 Server                   @relation(fields: [serverId], references: [id], onDelete: Cascade)
+  user                   User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Uptime, as measured from outside against the app's public URL.
+  //
+  // Deliberately separate from the healthCheck* fields above, which the agent
+  // runs on the server against the container's own IP at deploy time. That
+  // check answers "did this build come up", and it cannot answer "can anyone
+  // reach this", because it never traverses DNS, nginx or TLS. Two apps have
+  // now served 502 to the world for hours while the agent's check passed, so
+  // these have to be two different measurements rather than one reused.
+  //
+  // 'unknown' is a real state, not a placeholder: it is what an app gets when
+  // its server is offline or it has never been probed, and it is specifically
+  // not 'down', so a server-wide outage cannot be reported as every app on it
+  // failing independently.
+  uptimeStatus         String?         @default("unknown")
+  uptimeLastCheckedAt  DateTime?
+  uptimeLastStatusCode Int?
+  uptimeResponseMs     Int?
+  // Consecutive failures so far. A single bad probe is noise, so this has to
+  // cross a threshold before the app is called down and the owner is emailed.
+  uptimeFailureCount   Int             @default(0)
+  uptimeDownSince      DateTime?
+  uptimeChecks         UptimeCheck[]
+  mailCredential       MailCredential?
+
+  @@index([userId])
+  @@index([serverId])
+  @@map("deployments")
+}
+
+/// One outside-in probe of an app's public URL.
+///
+/// Kept as history rather than only a current value so "it went down twice
+/// this week" is answerable at all. Pruned by metrics-retention alongside the
+/// other time series; without that this is the fastest-growing table on the
+/// box, at one row per app per minute.
+model UptimeCheck {
+  id           String     @id @default(cuid())
+  deploymentId String
+  checkedAt    DateTime   @default(now())
+  /// 'up' | 'down'. Never 'unknown' - an unknown is a probe that was not run,
+  /// so there is nothing to record.
+  status       String
+  /// Null when the request never got far enough to receive one (DNS failure,
+  /// refused connection, TLS failure, timeout).
+  httpStatus   Int?
+  responseMs   Int?
+  /// Short machine-readable cause, e.g. HTTP_502, TIMEOUT, DNS_FAILURE.
+  error        String?
+  deployment   Deployment @relation(fields: [deploymentId], references: [id], onDelete: Cascade)
+
+  @@index([deploymentId, checkedAt])
+  @@map("uptime_checks")
+}
+
+model DeploymentHistory {
+  id            String     @id @default(cuid())
+  deploymentId  String
+  imageUri      String
+  commitSha     String?
+  createdAt     DateTime   @default(now())
+  isSuccessful  Boolean    @default(true)
+  type          String     @default("deploy")
+  branch        String?
+  duration      Int?
+  triggeredBy   String?
+  commitMessage String?
+  deployment    Deployment @relation(fields: [deploymentId], references: [id], onDelete: Cascade)
+
+  @@index([deploymentId, createdAt])
+  @@map("deployment_history")
+}
+
+model DeploymentExecution {
+  id                String          @id @default(cuid())
+  deploymentId      String
+  type              String          @default("deploy")
+  imageUri          String?
+  commitSha         String?
+  status            String          @default("PREPARING")
+  startedAt         DateTime        @default(now())
+  completedAt       DateTime?
+  healthCheckResult Json?
+  failureInsight    Json?
+  runtimeLogs       Json?
+  commitMessage     String?
+  performedBy       String?
+  ecsTaskArn        String? // Fargate task ARN - used to stop runaway tasks
+  failedPhase       String? // Phase at failure: BUILDING or DELIVERING - drives retry logic
+  deployment        Deployment      @relation(fields: [deploymentId], references: [id], onDelete: Cascade)
+  actor             User?           @relation(fields: [performedBy], references: [id])
+  logs              DeploymentLog[]
+
+  @@index([deploymentId, startedAt])
+  @@index([performedBy])
+  @@map("deployment_executions")
+}
+
+model DeploymentLog {
+  id          String              @id @default(cuid())
+  message     String
+  level       String              @default("info")
+  timestamp   DateTime            @default(now())
+  executionId String
+  execution   DeploymentExecution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+
+  @@index([executionId, timestamp])
+  @@map("deployment_logs")
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  title     String
+  message   String
+  type      String
+  category  String?
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+  @@map("notifications")
+}
+
+model Project {
+  id        String   @id @default(cuid())
+  name      String
+  rootPath  String
+  serverId  String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  server    Server   @relation(fields: [serverId], references: [id], onDelete: Cascade)
+
+  @@index([serverId])
+  @@map("projects")
+}
+
+model ServerAction {
+  id          String            @id @default(cuid())
+  serverId    String
+  type        String
+  payload     Json
+  status      String            @default("pending")
+  result      Json?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+  completedAt DateTime?
+  performedBy String?
+  logs        ServerActionLog[]
+  actor       User?             @relation(fields: [performedBy], references: [id])
+  server      Server            @relation(fields: [serverId], references: [id], onDelete: Cascade)
+
+  @@index([serverId, status, createdAt])
+  // Serves the "latest server_setup_core action for this server" lookup in
+  // GET /servers. The status-based index above can't: it filters on `type`,
+  // which isn't in that index, so the query fell back to a full seq scan of
+  // the whole table (62k rows, ~20ms per server, growing indefinitely).
+  @@index([serverId, type, createdAt])
+  @@index([performedBy])
+  @@map("server_actions")
+}
+
+model ServerActionLog {
+  id        String       @id @default(cuid())
+  actionId  String
+  message   String
+  level     String       @default("info")
+  timestamp DateTime     @default(now())
+  action    ServerAction @relation(fields: [actionId], references: [id], onDelete: Cascade)
+
+  @@index([actionId, timestamp])
+  @@map("server_action_logs")
+}
+
+model Backup {
+  id           String     @id @default(cuid())
+  deploymentId String
+  serverId     String
+  bucketName   String
+  s3Key        String
+  size         BigInt?
+  status       String     @default("pending")
+  createdAt    DateTime   @default(now())
+  expiresAt    DateTime?
+  isAutomatic  Boolean    @default(false)
+  note         String?
+  deployment   Deployment @relation(fields: [deploymentId], references: [id], onDelete: Cascade)
+  server       Server     @relation(fields: [serverId], references: [id], onDelete: Cascade)
+
+  @@index([deploymentId])
+  @@index([serverId])
+  @@index([expiresAt])
+  @@map("backups")
+}
+
+model BillingRecord {
+  id         String   @id @default(cuid())
+  userId     String
+  amount     Float
+  currency   String
+  status     String
+  type       String   @default("subscription") // subscription | vps | wallet_topup
+  txRef      String?  @unique
+  flwId      String?
+  // Which processor actually took the money; null on the oldest records. A
+  // financial record that cannot say who collected it is not reconcilable, and
+  // `flwId` alone does not say.
+  provider   String?
+  isTestMode Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([userId, createdAt])
+  @@index([createdAt])
+  @@map("billing_records")
+}
+
+// Dedicated wallet ledger for PAYG compute billing - deliberately NOT
+// BillingRecord (which admin.routes.ts's revenue queries and the customer
+// billing page both aggregate/list with no `type` filter; ~720 hourly debit
+// rows per active PAYG server per month would double-count admin revenue
+// totals and bury a customer's real receipts). Top-ups still ALSO create a
+// BillingRecord (type: wallet_topup) so admin revenue reporting stays
+// complete - this model exists purely for the wallet's own audit trail.
+// amount is signed: positive for a credit (topup/refund), negative for a
+// debit. balanceAfter lets a disputed charge be reconciled against the
+// ledger rather than trusting User.walletBalance alone. The unique
+// constraint on [vpsInstanceId, periodEnd] is the DB-level backstop against
+// double-billing the same hour if a cron tick ever overlaps another.
+model WalletTransaction {
+  id              String       @id @default(cuid())
+  userId          String
+  vpsInstanceId   String?
+  kind            String // topup | debit | refund | adjustment
+  amount          Decimal      @db.Decimal(14, 4)
+  currency        String
+  balanceAfter    Decimal      @db.Decimal(14, 4)
+  periodStart     DateTime?
+  periodEnd       DateTime?
+  hours           Int?
+  billingRecordId String?
+  createdAt       DateTime     @default(now())
+  user            User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vpsInstance     VpsInstance? @relation(fields: [vpsInstanceId], references: [id], onDelete: SetNull)
+
+  @@unique([vpsInstanceId, periodEnd])
+  @@index([userId, createdAt])
+  @@map("wallet_transactions")
+}
+
+model PasswordReset {
+  id        String   @id @default(cuid())
+  userId    String
+  otp       String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("password_resets")
+}
+
+model Otp {
+  id        String   @id @default(cuid())
+  userId    String
+  code      String
+  type      String
+  targetId  String?
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, code])
+  @@map("otps")
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String
+  serverId  String?
+  action    String
+  status    String
+  message   String?
+  ipAddress String?
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("audit_logs")
+}
+
+model Verification {
+  id        String   @id @default(cuid())
+  userId    String
+  type      String
+  targetId  String?
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+  @@map("verifications")
+}
+
+model Team {
+  id        String       @id @default(cuid())
+  name      String
+  slug      String       @unique
+  ownerId   String
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+  servers   Server[]
+  invites   TeamInvite[]
+  members   TeamMember[]
+  apiKeys   ApiKey[]
+  owner     User         @relation("TeamOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId])
+  @@map("teams")
+}
+
+model TeamMember {
+  id       String   @id @default(cuid())
+  teamId   String
+  userId   String
+  role     String   @default("DEVELOPER")
+  joinedAt DateTime @default(now())
+  team     Team     @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, userId])
+  @@index([userId])
+  @@map("team_members")
+}
+
+model TeamInvite {
+  id         String    @id @default(cuid())
+  teamId     String
+  email      String
+  role       String    @default("DEVELOPER")
+  token      String    @unique @default(cuid())
+  expiresAt  DateTime
+  acceptedAt DateTime?
+  createdAt  DateTime  @default(now())
+  team       Team      @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@index([teamId])
+  @@index([token])
+  @@map("team_invites")
+}
+
+model Database {
+  id                          String                   @id @default(cuid())
+  name                        String
+  engine                      String // POSTGRES | REDIS
+  version                     String
+  status                      String                   @default("provisioning") // provisioning | running | stopped | error
+  serverId                    String
+  userId                      String
+  containerName               String
+  port                        Int
+  databaseName                String? // null for Redis
+  username                    String? // null for Redis, encrypted
+  password                    String // encrypted
+  backupSchedule              String? // null | daily | weekly | monthly
+  /// The schedule a lapsed plan switched off, so renewing can switch it back on. Null when billing has not paused it.
+  billingPausedBackupSchedule String?
+  publicAccess                Boolean                  @default(false)
+  publicAccessExpiresAt       DateTime?
+  publicAccessExpiryWarnedAt  DateTime?
+  allowedIps                  Json                     @default("[]") // [{ ip: string, label: string | null }]
+  createdAt                   DateTime                 @default(now())
+  updatedAt                   DateTime                 @updatedAt
+  server                      Server                   @relation(fields: [serverId], references: [id], onDelete: Cascade)
+  user                        User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  backups                     DatabaseBackup[]
+  /// Marketplace apps this database was provisioned for.
+  linkedDeployments           Deployment[]             @relation("DeploymentDatabase")
+  /// Every app that uses this database, primary or not. See DeploymentDatabaseLink.
+  appLinks                    DeploymentDatabaseLink[]
+
+  @@index([userId])
+  @@index([serverId])
+  @@map("databases")
+}
+
+model SystemBackup {
+  id        String   @id @default(cuid())
+  filename  String
+  s3Key     String
+  s3Bucket  String
+  sizeBytes BigInt?
+  status    String   @default("pending")
+  error     String?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("system_backups")
+}
+
+model DatabaseBackup {
+  id          String    @id @default(cuid())
+  databaseId  String
+  serverId    String
+  bucketName  String
+  s3Key       String
+  size        BigInt?
+  status      String    @default("pending") // pending | completed | failed
+  engine      String // POSTGRES | REDIS
+  isAutomatic Boolean   @default(false)
+  note        String?
+  expiresAt   DateTime?
+  createdAt   DateTime  @default(now())
+  database    Database  @relation(fields: [databaseId], references: [id], onDelete: Cascade)
+  server      Server    @relation(fields: [serverId], references: [id], onDelete: Cascade)
+
+  @@index([databaseId])
+  @@index([serverId])
+  @@index([expiresAt])
+  @@map("database_backups")
+}
+
+model CronJob {
+  id               String       @id @default(cuid())
+  deploymentId     String
+  serverId         String
+  userId           String
+  name             String
+  command          String
+  schedule         String
+  status           String       @default("active") // active | paused
+  /// Paused by a lapsed plan rather than by the customer, so renewing resumes it and nothing else.
+  pausedForBilling Boolean      @default(false)
+  lastRunAt        DateTime?
+  lastRunStatus    String? // success | failed | running
+  lastRunOutput    String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+  runs             CronJobRun[]
+  deployment       Deployment   @relation(fields: [deploymentId], references: [id], onDelete: Cascade)
+
+  @@index([deploymentId])
+  @@index([userId])
+  @@map("cron_jobs")
+}
+
+/// An app's always-on process besides its web server: a Laravel queue worker,
+/// a Sidekiq or BullMQ consumer. Runs in its own container from the app's image,
+/// variables and volumes, moved onto each new version by every deploy and rollback.
+model AppWorker {
+  id           String     @id @default(cuid())
+  deploymentId String
+  name         String
+  command      String
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  deployment   Deployment @relation(fields: [deploymentId], references: [id], onDelete: Cascade)
+
+  @@unique([deploymentId, name])
+  @@map("app_workers")
+}
+
+model CronJobRun {
+  id          String    @id @default(cuid())
+  cronJobId   String
+  status      String // success | failed | running
+  output      String?
+  startedAt   DateTime  @default(now())
+  completedAt DateTime?
+  cronJob     CronJob   @relation(fields: [cronJobId], references: [id], onDelete: Cascade)
+
+  @@index([cronJobId, startedAt])
+  @@map("cron_job_runs")
+}
+
+/// SMTP credentials for one installed app.
+///
+/// Exists because Ghost needs seven environment variables before it can send a
+/// single email - mail__transport, mail__from and five mail__options__* keys -
+/// and WordPress, Listmonk and Cal.com each want the same facts under different
+/// names. Typing that per app, from the provider's docs, is how apps end up
+/// half-configured and members' signup emails silently never arrive.
+///
+/// Generic SMTP rather than per-provider API keys: Resend, Mailgun, SendGrid,
+/// Postmark and SES all speak SMTP, and so do the apps, so one form covers every
+/// provider with no vendor integration to write or keep working.
+///
+/// Keyed per deployment, not per user. Each app sends as itself: a blog and a
+/// newsletter tool on the same account legitimately want different From
+/// addresses and often different providers, and an account-level credential
+/// would mean editing one app's sender silently changed every other app's too.
+model MailCredential {
+  id           String     @id @default(cuid())
+  deploymentId String     @unique
+  /// SMTP host, e.g. smtp.resend.com
+  host         String
+  port         Int        @default(587)
+  /// Implicit TLS (465) rather than STARTTLS (587). Stored rather than derived
+  /// from the port because providers do not agree on that mapping.
+  secure       Boolean    @default(false)
+  username     String
+  /// Encrypted at rest, same as Server.password and Database.password.
+  password     String
+  /// The From address. Its domain needs SPF and DKIM, which is why it is asked
+  /// for rather than assumed from the app's own domain - a user on a
+  /// *.symplax.app subdomain cannot add DNS records to it.
+  fromEmail    String
+  fromName     String?
+  /// Last successful test send, so the UI can say the credentials were real at
+  /// least once rather than only well-formed.
+  lastTestedAt DateTime?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  deployment   Deployment @relation(fields: [deploymentId], references: [id], onDelete: Cascade)
+
+  @@map("mail_credentials")
+}
+
+/// Every database an app uses, not just its primary one.
+///
+/// linkedDatabaseId on Deployment is one-to-many and was enough while an app
+/// got at most one database: a marketplace entry declares a single engine, and
+/// the git path provisions none. A compose file routinely describes two - an
+/// app with Postgres and Redis is one of the most common shapes there is - and
+/// there was nowhere to record the second.
+///
+/// Added alongside rather than replacing it. linkedDatabaseId keeps its
+/// meaning as the app's primary database, which is exactly how backups and
+/// marketplace reconciliation already read it, so twenty-odd call sites carry
+/// on working unchanged. This table answers the wider question of what an app
+/// is wired to.
+model DeploymentDatabaseLink {
+  deploymentId String
+  databaseId   String
+  /// What the compose file called it ("db", "cache"), when it came from one.
+  serviceName  String?
+  createdAt    DateTime   @default(now())
+  deployment   Deployment @relation(fields: [deploymentId], references: [id], onDelete: Cascade)
+  database     Database   @relation(fields: [databaseId], references: [id], onDelete: Cascade)
+
+  @@id([deploymentId, databaseId])
+  @@index([databaseId])
+  @@map("deployment_database_links")
+}
+
+/// One web-console session: a root PTY opened on a server from the dashboard.
+///
+/// Recorded because the console is a full interactive root shell available to
+/// everyone who can reach the server in Symplax. Metadata alone would tell you
+/// a session happened and nothing about what it did, which is useless the one
+/// time it matters.
+model ConsoleSession {
+  id        String                  @id @default(cuid())
+  serverId  String
+  userId    String
+  startedAt DateTime                @default(now())
+  endedAt   DateTime?
+  /// Why it ended: 'closed' (user), 'idle', 'disconnected', 'error', 'server'.
+  endReason String?
+  /// Bytes recorded so far. Recording stops at RECORDING_BYTE_CAP and sets
+  /// truncated, so one `cat` of a large file cannot fill the disk.
+  bytes     Int                     @default(0)
+  truncated Boolean                 @default(false)
+  server    Server                  @relation(fields: [serverId], references: [id], onDelete: Cascade)
+  user      User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  chunks    ConsoleRecordingChunk[]
+
+  @@index([serverId, startedAt])
+  @@index([userId, startedAt])
+  @@map("console_sessions")
+}
+
+/// An append-only slice of a session's byte stream.
+///
+/// Chunks rather than one growing column: rewriting a blob every flush is
+/// quadratic in session length, and a long session would spend most of its
+/// time rewriting its own history.
+model ConsoleRecordingChunk {
+  id        String         @id @default(cuid())
+  sessionId String
+  seq       Int
+  /// 'in' for what the operator typed, 'out' for what the shell printed.
+  /// Separated so a replay can show only what was typed.
+  direction String
+  data      String
+  at        DateTime       @default(now())
+  session   ConsoleSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, seq])
+  @@map("console_recording_chunks")
+}
+
+/// Which Symplax users may use a given GitHub App installation.
+///
+/// GitHub issues one installation per account or organisation, and
+/// GitHubInstallation.installationId is unique, so the installation could only
+/// ever belong to the one Symplax user who installed it. A colleague with
+/// their own Symplax account who installed the App on the same org got the
+/// same installation id back, the upsert kept the original owner, and they
+/// were redirected to a "connected" page while seeing zero repositories.
+///
+/// The installation still records who installed it; this records everyone
+/// entitled to use it. A row is only ever written after GitHub itself
+/// confirms, against that person's own OAuth token, that they already have
+/// access to the installation. Symplax never widens access on its own.
+model GitHubInstallationAccess {
+  id             String             @id @default(cuid())
+  installationId String
+  userId         String
+  createdAt      DateTime           @default(now())
+  installation   GitHubInstallation @relation(fields: [installationId], references: [installationId], onDelete: Cascade)
+  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([installationId, userId])
+  @@index([userId])
+  @@map("github_installation_access")
+}
+
+/// A long-lived credential for scripts, CI and AI assistants. See API_KEYS_DESIGN.md.
+/// The key itself is never stored: only its SHA-256 hash, and its first characters for display.
+model ApiKey {
+  id               String    @id @default(cuid())
+  userId           String
+  /// The one workspace the key acts in. Null is the owner's personal workspace.
+  teamId           String?
+  name             String
+  /// "sk_live_ab12", so a list can say which key is which.
+  prefix           String
+  hash             String    @unique
+  scopes           String[]
+  expiresAt        DateTime?
+  expiryNotifiedAt DateTime?
+  lastUsedAt       DateTime?
+  lastUsedIp       String?
+  /// What last used it: cli, mcp (an AI assistant through `symplax mcp`) or api.
+  lastUsedVia      String?
+  /// The first time an AI assistant used it, to count who adopts MCP.
+  firstMcpUseAt    DateTime?
+  revokedAt        DateTime?
+  revokedById      String?
+  createdAt        DateTime  @default(now())
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  team             Team?     @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([teamId])
+  @@map("api_keys")
+}
+
+/// A `symplax login` waiting for someone to approve it in the browser (device flow).
+/// Holds the choices made on the approve page; the key itself is minted when the CLI
+/// collects it, so a plaintext key is never stored here.
+model CliLogin {
+  id             String    @id @default(cuid())
+  /// SHA-256 of the secret only the CLI holds; it polls with the secret.
+  deviceCodeHash String    @unique
+  /// What the person sees in the terminal and confirms in the browser, like WXYZ-1234.
+  userCode       String    @unique
+  clientName     String
+  requestIp      String?
+  status         String    @default("pending") // pending | approved | denied | consumed
+  userId         String?
+  teamId         String?
+  scopes         String[]
+  lifetimeDays   Int?
+  apiKeyId       String?
+  lastPolledAt   DateTime?
+  expiresAt      DateTime
+  createdAt      DateTime  @default(now())
+
+  @@index([expiresAt])
+  @@map("cli_logins")
+}
+
+/// A Buddy chat, kept for the person who had it. The whole chat (title, messages,
+/// approvals) is one encrypted blob: it can hold logs and variable values, and only
+/// the browser ever needs to read inside it. The id is made by the browser, so it is
+/// only unique per person.
+model AssistantChat {
+  id        String
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The workspace the chat belongs to: a team id, or "personal".
+  workspace String
+  pinned    Boolean  @default(false)
+  data      String   @db.Text
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@id([userId, id])
+  @@index([userId, workspace, updatedAt])
+  @@map("assistant_chats")
+}
+
+/// Settings an install keeps for itself, set from the dashboard rather than the
+/// environment: a self-hosted install's GitHub App, made from a manifest, is the
+/// first. Secret values are encrypted with ENCRYPTION_KEY.
+model InstanceSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+
+  @@map("instance_settings")
+}
+
+/// One row per self-hosted install that reports anonymous usage (see lib/telemetry.ts). Kept on
+/// the hosted install only. The id is a random number the install made for itself; there is no
+/// address, email, name or domain here, and the request's IP is not stored.
+model SelfHostedInstall {
+  id          String   @id
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+  pings       Int      @default(1)
+  version     String
+  os          String
+  arch        String
+  users       Int
+  servers     Int
+  apps        Int
+  databases   Int
+
+  @@index([lastSeenAt])
+  @@map("selfhosted_installs")
+}

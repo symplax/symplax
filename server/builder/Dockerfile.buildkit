@@ -1,0 +1,32 @@
+# ── Symplax BuildKit builder (replaces the Kaniko builder) ───────────────────
+# BuildKit is the engine behind `docker build`. It handles Alpine/musl,
+# multi-stage, apt installs, and post-build filesystem correctly - so NONE of the
+# Kaniko/amd64 workarounds are needed (no base rewrite, no --ignore-path, no
+# resolv/hosts restore, no libcurl bundling). The old Kaniko builder is kept as
+# Dockerfile.kaniko / entrypoint.kaniko.sh for instant rollback.
+#
+# Rootless is required: Fargate does not allow privileged containers, and rootless
+# buildkitd builds via user namespaces without them. `buildctl-daemonless.sh`
+# starts buildkitd on demand.
+FROM moby/buildkit:v0.16.0-rootless
+
+USER root
+
+# git (clone repos), python3 (auto-detect Dockerfile generator), curl+jq
+# (build log/complete callbacks - plain curl works now; BuildKit never wipes /).
+RUN apk add --no-cache git python3 curl jq ca-certificates
+
+# Amazon ECR credential helper - lets BuildKit push the image + read/write the
+# registry cache using the AWS creds passed in via env, with no aws-cli needed.
+ARG TARGETARCH=amd64
+RUN curl -fsSL "https://amazon-ecr-credential-helper-releases.s3.us-east-2.amazonaws.com/0.9.0/linux-${TARGETARCH}/docker-credential-ecr-login" \
+      -o /usr/local/bin/docker-credential-ecr-login \
+    && chmod +x /usr/local/bin/docker-credential-ecr-login
+
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+# Back to the unprivileged buildkit user (UID 1000) for the actual build.
+USER 1000
+ENV HOME=/home/user
+ENTRYPOINT ["/entrypoint.sh"]

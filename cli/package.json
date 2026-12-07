@@ -1,0 +1,42 @@
+{
+  "name": "symplax",
+  "version": "0.3.3",
+  "description": "Create, deploy and configure apps on Symplax from your terminal, CI or AI assistant, with an MCP server built in.",
+  "license": "MIT",
+  "homepage": "https://docs.symplax.com/cli/overview",
+  "keywords": [
+    "symplax",
+    "deploy",
+    "cli",
+    "vps",
+    "paas",
+    "mcp",
+    "model-context-protocol"
+  ],
+  "type": "module",
+  "bin": {
+    "symplax": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/index.js",
+    "dev": "tsx src/index.ts",
+    "test": "tsx test/cli.test.ts",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "dependencies": {
+    "commander": "^12.1.0",
+    "picocolors": "^1.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
+  }
+}
