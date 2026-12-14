@@ -49,7 +49,7 @@ fi
 # live in Symplax's registry. Here they come from Docker Hub, under the names
 # their publishers give them. Laravel's base is Symplax's own, so it is built on
 # the server once, from the same recipe, and kept.
-python3 - "$SX_BASE_ECR" <<'PYEOF'
+python3 -I - "$SX_BASE_ECR" <<'PYEOF'
 import re, sys
 ecr = sys.argv[1]
 special = {

@@ -1,5 +1,5 @@
 export const agentScript = `#!/usr/bin/env python3
-import os, time, json, threading, urllib.request, urllib.error, platform, shutil, stat, subprocess, hashlib, socket, datetime
+import os, time, json, threading, urllib.request, urllib.error, platform, shutil, stat, subprocess, hashlib, socket, datetime, shlex
 
 API_URL   = os.environ['SYMPLAX_API_URL']
 SERVER_ID = os.environ['SYMPLAX_SERVER_ID']
@@ -12,7 +12,7 @@ MAX_FILE_BYTES = 512 * 1024  # 512 KB
 # Mutable - updated in-memory when rotate_agent_secret action is processed
 _current_secret = SECRET
 
-VERSION   = '2.1.70' # CPU load no longer counts time spent waiting on the disk as busy, and is averaged since the previous report instead of read from half a second (2.1.69: a container with no address (Docker 29 says invalid IP) never reaches nginx, and servers where it did are repaired; queries work on MariaDB 11; a long address no longer stops nginx; deleting one app no longer breaks another's install (2.1.68: two certificate requests that arrive together now take turns (2.1.67: the login banner links to this install's own dashboard, not symplax.com; a scan no longer offers Symplax's own containers for adoption (2.1.66: a certificate waits for a running certbot)))
+VERSION   = '2.1.74' # apps no longer serve .git or .env, old configs included (2.1.71: nothing in a request becomes a command: a volume path from a Dockerfile can no longer run on the server, and every value is checked or quoted (2.1.70: CPU load no longer counts time spent waiting on the disk as busy, and is averaged since the previous report instead of read from half a second (2.1.69: a container with no address (Docker 29 says invalid IP) never reaches nginx, and servers where it did are repaired; queries work on MariaDB 11; a long address no longer stops nginx; deleting one app no longer breaks another's install (2.1.68: two certificate requests that arrive together now take turns (2.1.67: the login banner links to this install's own dashboard, not symplax.com; a scan no longer offers Symplax's own containers for adoption (2.1.66: a certificate waits for a running certbot)))))
 
 # HTTP statuses that mean "still starting up", not "wrong endpoint". The deploy
 # health check treats a mismatched status as terminal after 3 attempts, which is
@@ -352,7 +352,19 @@ def pg_enable_ssl(container, log=None):
         return False
 
 def set_db_port_access(port, public_access, allowed_ips=None):
-    allowed_ips = allowed_ips or []
+    if not str(port).isdigit() or not 0 < int(port) < 65536:
+        print('db port rule skipped: not a port number')
+        return
+    listed = allowed_ips or []
+    allowed_ips = []
+    for ip in listed:
+        try:
+            allowed_ips.append(safe_value('allowed address', ip, 'address'))
+        except Exception:
+            print('db port rule: an allowed address was skipped as not valid')
+    # A list with nothing usable in it must not read as "no list", which is open.
+    if listed and not allowed_ips:
+        public_access = False
     _wan = wan_iface()
     # Falls back to the old unscoped form only if the default route cannot be
     # read at all, which would mean this box has no internet route to speak of.
@@ -799,6 +811,54 @@ def _proxy_lines(container_ip, app_port):
     ]
 
 
+def with_hidden_files_closed(body):
+    """The same config, refusing .git, .env and the like before the app sees it.
+
+    An app that serves its whole folder hands these to anyone: the repository
+    with its history, and whatever secrets sit beside it. Added in front of
+    every 'location /' that leads to an app. .well-known is not matched, so
+    certificates still renew.
+    """
+    if 'proxy_pass' not in body:
+        return body
+    rule = 'location ~ /' + chr(92) + '.(git|svn|hg|env)(/|$|' + chr(92) + '.) { return 404; }'
+    out = []
+    for line in body.split(chr(10)):
+        if line.strip() == 'location / {' and not (out and out[-1].strip() == rule):
+            out.append(line[:len(line) - len(line.lstrip())] + rule)
+        out.append(line)
+    return chr(10).join(out)
+
+
+def close_hidden_files():
+    """Add that rule to app configs written before it existed.
+
+    All or nothing: if nginx will not accept the result, every file goes back to
+    what it was. Returns how many configs changed.
+    """
+    import glob as _glob
+    before = {}
+    for conf in _glob.glob('/etc/nginx/sites-enabled/*app_*.conf'):
+        try:
+            body = open(conf).read()
+            closed = with_hidden_files_closed(body)
+            if closed != body:
+                before[conf] = body
+                open(conf, 'w').write(closed)
+        except Exception as e:
+            print('hidden files: could not update ' + conf + ': ' + str(e))
+    if not before:
+        return 0
+    if os.system('nginx -t') != 0:
+        for conf, body in before.items():
+            open(conf, 'w').write(body)
+        print('hidden files: nginx refused the change, configs left as they were')
+        return 0
+    os.system('nginx -s reload')
+    print('hidden files closed in ' + str(len(before)) + ' app configs')
+    return len(before)
+
+
 def make_nginx_conf(domains, container_ip, app_port):
     """Config for every name this app answers to.
 
@@ -850,7 +910,7 @@ def make_nginx_conf(domains, container_ip, app_port):
     if others:
         lines += ['server {', '    listen 80;', '    server_name ' + ' '.join(others) + ';'] + body + ['}']
 
-    return nl.join(lines) + nl
+    return with_hidden_files_closed(nl.join(lines) + nl)
 
 
 # ── Action handlers ──────────────────────────────────────────────────────────
@@ -1319,7 +1379,7 @@ def restore_redis_rdb(container_name, rdb_path):
     )
     if target:
         subprocess.run(
-            f"docker run --rm -v {target}:/d -v {rdb_path}:/in.rdb:ro alpine sh -c '{rebuild}'",
+            f"docker run --rm -v {shlex.quote(target)}:/d -v {shlex.quote(rdb_path)}:/in.rdb:ro alpine sh -c '{rebuild}'",
             shell=True, timeout=120
         )
     subprocess.run(['docker', 'start', container_name], capture_output=True, timeout=30)
@@ -1619,11 +1679,80 @@ def stopped_containers_to_remove(keep):
     names = [n.strip() for n in out.stdout.splitlines() if n.strip()]
     return [n for n in names if n not in keep and not n.startswith(('symplax_', 'symplax-', 'app_'))]
 
+# ── what a request may put into a command ───────────────────────────────────
+# Values from an action end up in shell commands, file paths and nginx config,
+# all as root. Each of those has one allowed shape, checked here before any of
+# them is used. The API checks most of them too, and this does not rely on it.
+# Free text (variables, passwords, commands that run inside a container) is not
+# listed: it is passed as an argument or quoted where it is used.
+SAFE_SHAPES = {
+    'id': '[A-Za-z0-9][A-Za-z0-9_-]{0,127}',
+    'container': '[A-Za-z0-9][A-Za-z0-9_.-]{0,254}',
+    'domain': '([*][.])?[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}',
+    'image': '[A-Za-z0-9][A-Za-z0-9_./:@-]{0,510}',
+    'registry': '[A-Za-z0-9][A-Za-z0-9.-]{0,254}(:[0-9]{1,5})?',
+    'region': '[a-z][a-z0-9-]{1,30}',
+    'word': '[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',
+    'number': '[0-9]{1,9}',
+    'port': '[0-9]{1,5}',
+    'address': '[0-9A-Fa-f:.]{2,45}(/[0-9]{1,3})?',
+}
+SAFE_FIELDS = {
+    'appId': 'id', 'deploymentId': 'id', 'databaseId': 'id', 'backupId': 'id', 'jobId': 'id',
+    'containerName': 'container', 'container': 'container', 'originalContainerName': 'container', 'shadowName': 'container',
+    'domain': 'domain', 'imageUri': 'image', 'image': 'image', 'ecrRegistry': 'registry',
+    'engine': 'word', 'version': 'word', 'port': 'port', 'appPort': 'port', 'publicPort': 'port',
+    'dbIndex': 'number', 'tail': 'number',
+}
+
+def safe_value(label, value, shape):
+    import re as _re
+    if value is None or value == '':
+        return value
+    text = str(value)
+    ok = not isinstance(value, (dict, list, bool)) and _re.fullmatch(SAFE_SHAPES[shape], text) is not None
+    if ok and shape == 'port':
+        ok = 0 < int(text) < 65536
+    if ok and shape == 'address':
+        import ipaddress
+        try:
+            ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            ok = False
+    if not ok:
+        raise Exception('Refused: ' + label + ' is not a valid value')
+    return value
+
+def check_action_values(payload):
+    for key, shape in SAFE_FIELDS.items():
+        safe_value(key, payload.get(key), shape)
+    for name in payload.get('domains') or []:
+        safe_value('domains', name, 'domain')
+    for redirect in payload.get('redirects') or []:
+        safe_value('redirects', redirect.get('from'), 'domain')
+        safe_value('redirects', redirect.get('to'), 'domain')
+    for address in payload.get('allowedIps') or []:
+        safe_value('allowedIps', address, 'address')
+    for worker in (payload.get('workers') or []) + [payload.get('worker') or {}]:
+        safe_value('worker id', worker.get('id'), 'id')
+    safe_value('region', (payload.get('awsCredentials') or {}).get('region'), 'region')
+
 def handle_action(action):
     try:
         aid     = action['id']
         atype   = action.get('type', '')
         payload = action.get('payload') or {}
+
+        try:
+            check_action_values(payload)
+        except Exception as e:
+            # A deploy is waited on, so it is told as well as the action.
+            if atype in ('app_pull_deploy', 'app_rollback'):
+                try:
+                    api_post('/agent/deployment-event', {'deploymentId': payload.get('appId'), 'state': 'FAILED', 'message': str(e)})
+                except Exception:
+                    pass
+            raise
 
         if atype in ['server_list_directory', 'list_directory']:
             relativePath = payload.get('relativePath') or ''
@@ -3555,8 +3684,11 @@ bantime = 3600
                                     # Shell glob so '*' actually expands - argv form left the
                                     # literal '*' and rm errored, so the target was never wiped
                                     # and restores overlaid onto stale data. Include dotfiles.
-                                    subprocess.run(f'rm -rf {data_dir}/* {data_dir}/.[!.]* 2>/dev/null || true', shell=True)
-                                    subprocess.run(f'cp -r {extracted_vol_path}/* {data_dir}/ 2>/dev/null || true', shell=True)
+                                    if not os.path.realpath(data_dir).startswith('/var/lib/docker/volumes/'):
+                                        raise Exception('Refused: the backup names a path outside Docker volumes')
+                                    _data = shlex.quote(data_dir)
+                                    subprocess.run(f'rm -rf {_data}/* {_data}/.[!.]* 2>/dev/null || true', shell=True)
+                                    subprocess.run(f'cp -r {shlex.quote(extracted_vol_path)}/* {_data}/ 2>/dev/null || true', shell=True)
                                 else:
                                     # Fallback through docker cp if host path is inaccessible
                                     subprocess.run(['docker', 'cp', f'{extracted_vol_path}/.', f'{container_name}:{dest_path}'], capture_output=True)
@@ -3619,7 +3751,7 @@ bantime = 3600
             # process environment (never the command string).
             import re as _re
             for _v, _lbl in ((db_user, 'username'), (db_name, 'database name'), (container_name, 'container name')):
-                if _v and not _re.match(r'^[A-Za-z0-9_.-]+$', str(_v)):
+                if _v and not _re.fullmatch('[A-Za-z0-9_.-]+', str(_v)):
                     raise Exception(f'Unsafe {_lbl} for backup')
             try:
                 if engine == 'POSTGRES':
@@ -3683,7 +3815,7 @@ bantime = 3600
                     _ch_user = db_user or 'default'
                     backup_file = f'ch_backup_{backup_id}.zip'
                     cmd = (
-                        f"docker exec {container_name} clickhouse-client --user {_ch_user} --password {db_pass} "
+                        f"docker exec {container_name} clickhouse-client --user {_ch_user} --password {shlex.quote(str(db_pass))} "
                         f"--query \\"BACKUP DATABASE {db_name} TO Disk('backups', '{backup_file}')\\""
                     )
                     result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=300)
@@ -3694,7 +3826,7 @@ bantime = 3600
                     subprocess.run(f'docker exec {container_name} rm -f /var/lib/clickhouse/backups/{backup_file}', shell=True, timeout=30)
                 else:
                     # Redis: trigger BGSAVE then poll LASTSAVE until it changes
-                    auth_args = f'-a {db_pass}' if db_pass else ''
+                    auth_args = f'-a {shlex.quote(str(db_pass))}' if db_pass else ''
                     def redis_cmd(c):
                         r = subprocess.run(f'docker exec {container_name} redis-cli {auth_args} {c}', shell=True, capture_output=True, text=True, timeout=30)
                         return r.stdout.strip()
@@ -3744,7 +3876,7 @@ bantime = 3600
             # Same as backup: identifiers must be safe shell tokens; password via env only.
             import re as _re
             for _v, _lbl in ((db_user, 'username'), (db_name, 'database name'), (container_name, 'container name')):
-                if _v and not _re.match(r'^[A-Za-z0-9_.-]+$', str(_v)):
+                if _v and not _re.fullmatch('[A-Za-z0-9_.-]+', str(_v)):
                     raise Exception(f'Unsafe {_lbl} for restore')
             try:
                 fetch_backup(download_url, zip_name)
@@ -3805,12 +3937,12 @@ bantime = 3600
                     restore_file = f'ch_restore_{backup_id}.zip'
                     subprocess.run(f'docker cp {zip_name} {container_name}:/var/lib/clickhouse/backups/{restore_file}', shell=True, check=True, timeout=60)
                     drop_cmd = (
-                        f"docker exec {container_name} clickhouse-client --user {_ch_user} --password {db_pass} "
+                        f"docker exec {container_name} clickhouse-client --user {_ch_user} --password {shlex.quote(str(db_pass))} "
                         f"--query \\"DROP DATABASE IF EXISTS {db_name}\\""
                     )
                     subprocess.run(drop_cmd, shell=True, capture_output=True, text=True, timeout=60)
                     restore_cmd = (
-                        f"docker exec {container_name} clickhouse-client --user {_ch_user} --password {db_pass} "
+                        f"docker exec {container_name} clickhouse-client --user {_ch_user} --password {shlex.quote(str(db_pass))} "
                         f"--query \\"RESTORE DATABASE {db_name} FROM Disk('backups', '{restore_file}')\\""
                     )
                     result = subprocess.run(restore_cmd, shell=True, capture_output=True, text=True, timeout=300)
@@ -3896,8 +4028,8 @@ bantime = 3600
                     size_bytes = 0
                     try:
                         du = subprocess.run(
-                            f"docker exec {container_name} du -sb {dest} 2>/dev/null | cut -f1",
-                            shell=True, capture_output=True, text=True, timeout=10
+                            ['docker', 'exec', container_name, 'du', '-sb', dest],
+                            capture_output=True, text=True, timeout=10
                         )
                         if du.returncode == 0 and du.stdout.strip():
                             size_bytes = int(du.stdout.strip())
@@ -4392,7 +4524,7 @@ bantime = 3600
 \"\"\"
                     # Write new config
                     with open(conf_path, 'w') as f:
-                        f.write(conf)
+                        f.write(with_hidden_files_closed(conf))
                     os.system('nginx -t && nginx -s reload')
 
                     # Wait then verify
@@ -5609,7 +5741,7 @@ except Exception as e:
             # Reject anything that isn't a plain single-line cron expression so a crafted
             # schedule can't inject extra root cron lines into /etc/cron.d.
             import re as _re
-            if not _re.match(r'^[0-9A-Za-z*/,\\- ]+$', str(schedule)):
+            if not _re.fullmatch(r'^[0-9A-Za-z*/,\\- ]+$', str(schedule)):
                 raise Exception('Invalid cron schedule')
             cron_path = f'/etc/cron.d/symplax-{job_id}'
             with open(cron_path, 'w') as f:
@@ -5693,7 +5825,7 @@ except Exception as e:
 
             # Reject anything that isn't a plain single-line cron expression (see setup_cron).
             import re as _re
-            if not _re.match(r'^[0-9A-Za-z*/,\\- ]+$', str(schedule)):
+            if not _re.fullmatch(r'^[0-9A-Za-z*/,\\- ]+$', str(schedule)):
                 raise Exception('Invalid cron schedule')
             cron_path = f'/etc/cron.d/symplax-{job_id}'
             prefix = '# ' if paused else ''
@@ -6043,6 +6175,10 @@ def main():
         reconcile_nginx_ips()
     except Exception as e:
         print('nginx reconcile error:', e)
+    try:
+        close_hidden_files()
+    except Exception as e:
+        print('hidden files error:', e)
 
     # Databases first: an open port is the one thing here worth fixing before
     # the agent starts doing anything else.
@@ -6083,6 +6219,11 @@ def main():
                     reconcile_nginx_ips()
                 except Exception as e:
                     print('nginx reconcile error:', e)
+                # On the tick too: certbot and older paths rewrite these files.
+                try:
+                    close_hidden_files()
+                except Exception as e:
+                    print('hidden files error:', e)
 
                 # Every 10 minutes rather than every tick. Drift here comes
                 # from deploys and manual edits, not from anything that

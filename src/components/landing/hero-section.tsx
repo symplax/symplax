@@ -4,7 +4,7 @@ import { button } from './buttons';
 import { Earth } from './earth';
 import { useMode } from './mode-context';
 import { InstallCommand } from './install-command';
-import { GUIDE_URL, MODES, NOTIFY_URL } from './modes';
+import { GUIDE_URL, MODES, NOTIFY_URL, REPO_PUBLIC, REPO_URL } from './modes';
 import { WorksWith } from './works-with';
 
 const solid = button('solid');
@@ -52,9 +52,16 @@ export function HeroSection() {
               <p style={{ textWrap: 'balance' }} className="mb-8 max-w-xl text-lg leading-relaxed text-muted-foreground md:text-xl">{m.line}</p>
 
               {mode === 'self-hosted' && (
-                <a href={GUIDE_URL} className={outlined}>
-                  Read the guide
-                </a>
+                <div className="flex flex-wrap items-center gap-3">
+                  <a href={GUIDE_URL} className={outlined}>
+                    Read the guide
+                  </a>
+                  {REPO_PUBLIC && (
+                    <a href={REPO_URL} target="_blank" rel="noopener noreferrer" className={outlined}>
+                      View the code
+                    </a>
+                  )}
+                </div>
               )}
 
               {mode === 'cloud' && (

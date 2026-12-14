@@ -36,7 +36,7 @@ const nextConfig = {
     // comparisons or Symplax Cloud's legal pages, and no /admin, which is the company back-office (revenue, plans,
     // every customer). Signed out, the dashboard sends people to log in.
     const selfHosted = process.env.NEXT_PUBLIC_SYMPLAX_MODE === 'selfhosted'
-      ? ['/', '/pricing', '/compare/:path*', '/changelog', '/privacy', '/terms', '/admin', '/admin/:path*']
+      ? ['/', '/ways/:path*', '/pricing', '/compare/:path*', '/changelog', '/privacy', '/terms', '/admin', '/admin/:path*']
           .map((source) => ({ source, destination: '/dashboard', permanent: false }))
       : [];
     return [
@@ -59,7 +59,13 @@ const nextConfig = {
           { source: '/ingest/array/:path*', destination: 'https://eu-assets.i.posthog.com/array/:path*' },
           { source: '/ingest/:path*', destination: 'https://eu.i.posthog.com/:path*' },
         ];
-    return [
+    // A link that names a way in gets that way's own preview image (app/ways). The address stays as it was.
+    const ways = ['self-hosted', 'apps'].map((mode) => ({
+      source: '/',
+      has: [{ type: 'query', key: 'mode', value: mode }],
+      destination: `/ways/${mode}`,
+    }));
+    const afterFiles = [
       ...posthog,
       {
         source: '/api/:path*',
@@ -70,6 +76,8 @@ const nextConfig = {
         destination: 'http://localhost:3001/socket.io/:path*',
       },
     ];
+    // beforeFiles: "/" is a real page, so a later rewrite of it would never be reached.
+    return { beforeFiles: ways, afterFiles };
   },
 };
 

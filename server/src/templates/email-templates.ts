@@ -1555,8 +1555,7 @@ function productUpdateHtml(name: string, ctaUrl: string, u: ProductUpdate) {
     </tr>
     <tr>
       <td class="pad pad-t" style="padding:32px 32px 0;">
-        <span style="font-size:10px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#059669;">Product update</span>
-        <p style="margin:14px 0 12px;font-size:16px;font-weight:600;color:#0f172a;" class="t-strong">Hey ${esc(name)},</p>
+        <p style="margin:0 0 12px;font-size:16px;font-weight:600;color:#0f172a;" class="t-strong">Hey ${esc(name)},</p>
         ${u.intro.map((t, i) => p(t, i === u.intro.length - 1)).join('\n        ')}
       </td>
     </tr>
@@ -1658,6 +1657,41 @@ const OCTOBER: ProductUpdate = {
 
 export const getOctoberUpdateTemplate = (name: string, ctaUrl: string) => productUpdateHtml(name, ctaUrl, OCTOBER);
 export const getOctoberUpdateText = (name: string, ctaUrl: string) => productUpdateText(name, ctaUrl, OCTOBER);
+
+/** November product update. Leads with Self-Hosted and the code being public. */
+const NOVEMBER: ProductUpdate = {
+  preheader: 'Run Symplax on your own server, add workers and bots, bring your data with you, and domains that look after themselves.',
+  intro: ['Quick update from David, founder of Symplax. The big one this time: you can now run Symplax on your own server, and the code is public.'],
+  features: [
+    [
+      'Symplax Self-Hosted (beta)',
+      'Install the whole dashboard on your own server with one command. It updates with one click and can back itself up.',
+      'The code is on GitHub at github.com/symplax/symplax, under AGPL-3.0.',
+    ],
+    [
+      'Workers and background apps',
+      'Run queues and other always-on processes next to your app, or deploy a bot that has no website at all.',
+      'If a new version of a bot does not stay up, the previous one keeps running.',
+    ],
+    [
+      'Bring your data with you',
+      'Import an existing database from another provider into Symplax, and link a database to your app from its own page.',
+      'Postgres now has SSL, for new and existing databases.',
+    ],
+    [
+      'Domains that look after themselves',
+      'www redirects to your domain, or the reverse, and we check your DNS while you type it.',
+      'Certificates renew on their own.',
+    ],
+  ],
+  after: [
+    'Also: Laravel apps now build properly, build logs play live, a missing branch or variable is named clearly, and if a paid server pauses you have 7 days before anything is deleted.',
+  ],
+  ctaLabel: 'Open your dashboard',
+};
+
+export const getNovemberUpdateTemplate = (name: string, ctaUrl: string) => productUpdateHtml(name, ctaUrl, NOVEMBER);
+export const getNovemberUpdateText = (name: string, ctaUrl: string) => productUpdateText(name, ctaUrl, NOVEMBER);
 
 /**
  * Plain-English causes for the probe's machine-readable error codes.

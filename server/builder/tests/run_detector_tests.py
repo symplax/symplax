@@ -41,7 +41,7 @@ def extract_detector() -> str:
 
     lines = script.split('\n')
     try:
-        start = next(i for i, l in enumerate(lines) if 'python3 - . <<' in l)
+        start = next(i for i, l in enumerate(lines) if 'python3 -I - . <<' in l)
         end = next(i for i in range(start, len(lines)) if lines[i] == 'PYEOF')
     except StopIteration:
         sys.exit('Could not find the detector heredoc in the buildspec.')

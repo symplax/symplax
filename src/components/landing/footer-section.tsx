@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Image from "next/image";
 import { Icon } from "@iconify/react";
 import { comparisons } from "@/data/comparisons";
+import { REPO_PUBLIC, REPO_URL } from "./modes";
 
 // "Compare" column is pulled straight from src/data/comparisons.ts - add a
 // new competitor there and its footer link (and internal link, for SEO
@@ -16,6 +17,7 @@ const footerLinks: Record<string, { name: string; href: string }[]> = {
     { name: "Documentation", href: "/docs" },
     { name: "Self-hosting", href: "https://docs.symplax.com/selfhost/overview" },
     { name: "CLI", href: "https://docs.symplax.com/cli/overview" },
+    ...(REPO_PUBLIC ? [{ name: "GitHub", href: REPO_URL }] : []),
   ],
   Compare: Object.values(comparisons).map((c) => ({
     name: `vs ${c.competitorName}`,

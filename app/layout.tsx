@@ -13,7 +13,7 @@ import { VpsPurchaseModalProvider } from '@/context/VpsPurchaseModalContext';
 import { ThemeProvider } from '@/components/providers/ThemeProvider';
 import { AnalyticsIdentity } from '@/components/AnalyticsIdentity';
 
-const OG_IMAGE = 'https://res.cloudinary.com/dioiyb833/image/upload/f_auto,q_auto:good,w_1200,h_630,c_fill,dpr_auto/v1785447943/OG_image_fp2l3s.png';
+const OG_IMAGE = '/og/cloud.png';
 
 export const metadata: Metadata = {
   title: {
@@ -87,7 +87,7 @@ export const metadata: Metadata = {
         url: OG_IMAGE,
         width: 1200,
         height: 630,
-        alt: 'Symplax — VPS Management Platform',
+        alt: 'Symplax Cloud: any server, one dashboard',
         type: 'image/png',
       },
     ],

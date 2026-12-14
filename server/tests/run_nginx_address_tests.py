@@ -25,7 +25,7 @@ def run(cmd, **_):
     else: raise AssertionError('unexpected command: ' + str(cmd))
     return types.SimpleNamespace(stdout=out, stderr='', returncode=0)
 ns = {'os': types.SimpleNamespace(path=os.path, system=lambda c: reloads.append(c) or 0), 'subprocess': types.SimpleNamespace(run=run), 'open': open}
-for name in ['container_address', '_proxy_lines', 'make_nginx_conf', 'allow_long_names', 'write_app_nginx', 'reconcile_nginx_ips']:
+for name in ['container_address', '_proxy_lines', 'with_hidden_files_closed', 'make_nginx_conf', 'allow_long_names', 'write_app_nginx', 'reconcile_nginx_ips']:
     m = re.search(r'^def ' + name + r'\(.*?(?=^def |^# ──|^[A-Z_]+ *=)', src, re.S | re.M)
     assert m, name
     exec(m.group(0), ns)

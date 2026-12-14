@@ -74,6 +74,7 @@ Symplax is a managed SaaS platform for VPS management. The hosted product is at 
 - No plans, wallet or billing on a self-hosted install: every feature is unlocked, including teams and roles, with no limits. You connect servers you own; it does not sell servers
 - Apps are built on the server they deploy to. Sign-up closes after the first account (people join by invitation). No "Sign in with GitHub" there: email and password, and the admin connects a GitHub App for private repos and auto-deploy
 - Updates from Settings, Updates in the dashboard. Symplax can back itself up (off until turned on): a nightly encrypted file, opened with a recovery key the admin saves, and a lost server is rebuilt by running the installer on a new one. Apps and their data are not in that backup
+- It is open source under AGPL-3.0, and the code is at https://github.com/symplax/symplax
 - It is beta. Guides: https://docs.symplax.com/selfhost/overview
 
 ### Security

@@ -10,7 +10,7 @@ machine is exercised; the rest are skipped, by name, rather than pulled.
 
     python3 tests/run_db_import_tests.py
 """
-import json, os, re, subprocess, sys, time, urllib.parse, urllib.request, uuid, shutil
+import json, os, re, shlex, subprocess, sys, time, urllib.parse, urllib.request, uuid, shutil
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(HERE, '..')
@@ -45,7 +45,7 @@ if not (helpers and redis_restore):
     done()
 
 progress = []
-ns = {'os': os, 'subprocess': subprocess, 'json': json, 'time': time, 'urllib': urllib, 'shutil': shutil, 'SERVER_ID': 'test',
+ns = {'os': os, 'shlex': shlex, 'subprocess': subprocess, 'json': json, 'time': time, 'urllib': urllib, 'shutil': shutil, 'SERVER_ID': 'test',
       'api_post': lambda path, payload: progress.append(payload.get('message'))}
 exec(redis_restore.group(0), ns)
 exec(helpers.group(0), ns)

@@ -3,7 +3,7 @@ import { notFound } from 'next/navigation';
 import { comparisons, getComparison } from '@/data/comparisons';
 import { ComparePageClient } from '@/components/compare/ComparePageClient';
 
-const OG_IMAGE = 'https://res.cloudinary.com/dioiyb833/image/upload/f_auto,q_auto:good,w_1200,h_630,c_fill,dpr_auto/v1785447943/OG_image_fp2l3s.png';
+const OG_IMAGE = '/og/cloud.png';
 
 export function generateStaticParams() {
   return Object.keys(comparisons).map((slug) => ({ slug }));

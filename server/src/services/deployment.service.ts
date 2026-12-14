@@ -483,6 +483,9 @@ export class DeploymentService {
         ? await GitHubAppService.getTokenForRepo(deployment.user.id, owner, repo, deployment.user.githubAccessToken)
         : null;
       const githubToken = resolvedToken?.token;
+      // Only a GitHub App token (one hour, read only, chosen repos) ever leaves
+      // for a builder. The sign-in token never expires, so it stays here.
+      const buildToken = resolvedToken?.source === 'app' ? resolvedToken.token : undefined;
 
       // Get latest commit with fallback
       let commitSha: string = Date.now().toString(36); // fallback: e.g. "lxyz1234"
@@ -706,7 +709,7 @@ export class DeploymentService {
         branch: deployment.branch,
         commitSha,
         imageUri,
-        githubToken,
+        githubToken: buildToken,
         rootPath: deployment.rootPath || undefined,
         dockerfilePath: (deployment as any).dockerfilePath || undefined,
         startCommand: deployment.startCommand || undefined,

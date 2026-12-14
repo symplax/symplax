@@ -14,7 +14,7 @@ src = subprocess.run(['npx','tsx','-e',"process.stdout.write(require('./src/lib/
 d = tempfile.mkdtemp(prefix='wwwtest-')
 src = src.replace('/etc/nginx/sites-enabled/', d + '/')
 ns = {'os': os}
-for name in ['_proxy_lines','make_nginx_conf','write_alias_redirects','nginx_server_names','alias_names','allow_long_names','write_app_nginx']:
+for name in ['_proxy_lines','with_hidden_files_closed','make_nginx_conf','write_alias_redirects','nginx_server_names','alias_names','allow_long_names','write_app_nginx']:
     m = re.search(r'^def ' + name + r'\(.*?(?=^def |^# ──|^[A-Z_]+ *=)', src, re.S | re.M)
     assert m, name
     exec(m.group(0), ns)

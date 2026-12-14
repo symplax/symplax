@@ -51,7 +51,7 @@ export const comparisons: Record<string, ComparisonConfig> = {
     hero: {
       headline: 'Symplax vs. Coolify',
       subhead:
-        'Both put a dashboard on a server you own. Coolify is open source and free to self-host. Symplax is a hosted dashboard, with a free self-hosted edition that is still in beta.',
+        'Both put a dashboard on a server you own. Coolify is open source and free to self-host. Symplax is a hosted dashboard, with a free, open-source self-hosted edition that is still in beta.',
       symplaxCardBody:
         'you want a hosted dashboard with nothing to install, one-click databases, Buddy to explain a failed deploy, and prices in naira. Or run Symplax Self-Hosted on your own server, free.',
       competitorCardBody:
@@ -167,7 +167,7 @@ export const comparisons: Record<string, ComparisonConfig> = {
     hero: {
       headline: 'Symplax vs. Dokploy',
       subhead:
-        'Both put a dashboard on servers you own. Dokploy is open source and free to self-host, with a paid Dokploy Cloud. Symplax is a hosted dashboard, with a free self-hosted edition that is still in beta.',
+        'Both put a dashboard on servers you own. Dokploy is open source and free to self-host, with a paid Dokploy Cloud. Symplax is a hosted dashboard, with a free, open-source self-hosted edition that is still in beta.',
       symplaxCardBody:
         'you want a hosted dashboard with nothing to install, an activity log without an enterprise plan, Buddy to explain a failed deploy with no AI key of your own, and prices in naira.',
       competitorCardBody:

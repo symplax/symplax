@@ -11,6 +11,15 @@ import { ModeProvider } from "@/components/landing/mode-context";
 const updates = [
   {
     version: "DEC",
+    date: "December 7, 2026",
+    title: "Symplax is open source",
+    description: "The code for self-hosted Symplax is now public under AGPL-3.0, at github.com/symplax/symplax. Self-hosting is still in beta.",
+    changes: [
+      { type: "Self-hosted", text: "Version 0.2.0 is the first public release. Existing installs get it from Settings, then Updates." },
+    ]
+  },
+  {
+    version: "DEC",
     date: "December 1–3, 2026",
     title: "Deploys that fail clearly",
     description: "A wrong branch now stops with a clear message, and a domain and its www address get their certificates together.",

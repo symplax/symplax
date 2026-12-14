@@ -133,7 +133,7 @@ function SelfHostedPricing({ setMode }: { setMode: (mode: "cloud") => void }) {
           <span className="block text-primary">On your own server.</span>
         </h2>
         <p className="mt-6 max-w-xl text-lg leading-relaxed text-muted-foreground">
-          There are no plans, wallet or billing. Everyone on an install has every feature, and no Symplax account is needed.
+          There are no plans, wallet or billing. Everyone on an install has every feature, no Symplax account is needed, and the code is open source.
         </p>
 
         <div className="fx-page mt-10 grid gap-px overflow-hidden rounded-xl border border-border bg-border md:grid-cols-3">

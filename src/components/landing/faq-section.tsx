@@ -59,7 +59,7 @@ const SELF_HOSTED: Answer[] = [
   },
   {
     q: 'Is it really free?',
-    a: 'Yes. There are no plans or limits to buy. You pay only for your own server.',
+    a: 'Yes. There are no plans or limits to buy, and the code is open source under AGPL-3.0. You pay only for your own server.',
   },
   {
     q: 'Where do my apps build?',

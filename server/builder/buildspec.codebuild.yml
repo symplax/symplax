@@ -19,7 +19,7 @@ phases:
         # >>> sx-shared: callbacks. Also runs on a customer's server for a self-hosted
         # build (server/src/lib/local-build.ts), so it must not use AWS.
         # ---- callbacks to the Symplax API (same endpoints as the Fargate builder) ----
-        jesc() { python3 -c 'import json,sys;print(json.dumps(sys.stdin.read())[1:-1])'; }
+        jesc() { python3 -I -c 'import json,sys;print(json.dumps(sys.stdin.read())[1:-1])'; }
         # Lines are spooled and sent in batches by a background shipper, about once
         # a second. Sending each one and waiting for the reply took about half a
         # second a line from here, which was most of a long build's time.
@@ -46,7 +46,7 @@ phases:
             sleep 0.1  # lets a write that opened the old file before the move finish
           fi
           # Up to 200 lines a request. A batch that could not be sent stays for the next round.
-          python3 - "$batch" "$EXECUTION_ID" > /tmp/sx-log-bodies <<'PY'
+          python3 -I - "$batch" "$EXECUTION_ID" > /tmp/sx-log-bodies <<'PY'
         import json, sys
         rows = []
         for raw in open(sys.argv[1], encoding='utf-8', errors='replace'):
@@ -137,23 +137,79 @@ phases:
         # <<< sx-shared: callbacks
 
         log "Setting the stage..."
-        aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null 2>&1 || fail "ECR login failed"
-        if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin >/dev/null 2>&1 || log "Docker Hub login failed — continuing with anonymous pulls"; fi
+        # >>> sx-timed
+        # Each setup step says how long it took and what it printed. The build log is
+        # shown to customers, so credentials, account numbers and resource names are
+        # taken out of every line first.
+        redact() {
+          local l="$1"
+          [ -n "${DOCKERHUB_TOKEN:-}" ] && l="${l//"$DOCKERHUB_TOKEN"/***}"
+          [ -n "${DOCKERHUB_USERNAME:-}" ] && l="${l//"$DOCKERHUB_USERNAME"/***}"
+          printf '%s' "$l" | sed -E 's/arn:aws[^[:space:],)"]*/[resource]/g; s/[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[registry]/g; s/[0-9]{12}/***/g'
+        }
+        timed() {  # timed "<what>" <command...>  returns what the command returned
+          local what=$1; shift
+          local began; began=$(date +%s%N)
+          "$@" > /tmp/sx-step-out 2>&1
+          local rc=$?
+          local ms=$(( ($(date +%s%N) - began) / 1000000 ))
+          # While a step works it is our own plumbing (Docker's credential warning,
+          # builder names, timings): it goes to this machine's log only. The
+          # customer sees it when the step fails.
+          local say=echo result="ok"
+          if [ "$rc" -ne 0 ]; then say=log; result="failed, exit $rc"; fi
+          local line
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -n "$line" ] && $say "  $(redact "$line")"
+          done < /tmp/sx-step-out
+          $say "Setup: $what took $((ms / 1000)).$(( (ms % 1000) / 100 ))s ($result)"
+          return $rc
+        }
+        # <<< sx-timed
+        ecr_login() { aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$REGISTRY"; }
+        hub_login() { echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin; }
         # BuildKit builder with the docker-container driver, enables registry cache + push.
-        docker buildx create --use --name sx --driver docker-container --buildkitd-flags '--allow-insecure-entitlement network.host' >/dev/null 2>&1 || docker buildx use sx
+        create_builder() { docker buildx create --use --name sx --driver docker-container --buildkitd-flags '--allow-insecure-entitlement network.host' || docker buildx use sx; }
+
+        timed "registry login" ecr_login || fail "ECR login failed"
+        if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+          timed "Docker Hub login" hub_login || log "Docker Hub login failed — continuing with anonymous pulls"
+        else
+          echo "Setup: Docker Hub login skipped, no credentials"
+        fi
+        timed "builder creation" create_builder
 
         # >>> sx-shared: prepare. Clone, then make the Dockerfile and the build flags.
         # Also runs on a customer's server for a self-hosted build, so no AWS in here.
         log "Grabbing your latest code..."
         AUTH_URL="$REPO_URL"
         if [ -n "${GITHUB_TOKEN:-}" ]; then AUTH_URL=$(printf '%s' "$REPO_URL" | sed "s#https://#https://x-access-token:${GITHUB_TOKEN}@#"); fi
-        git clone --depth 1 "$AUTH_URL" repo >/dev/null 2>&1 || fail "Could not download your code. If the repository is private, give Symplax access (Apps, New app, Adjust GitHub App permissions), then redeploy."
+        # >>> sx-clone
+        if ! git clone --depth 1 -- "$AUTH_URL" repo > /tmp/sx-clone-out 2>&1; then
+          # git's own words say why. Anything before an @ in an address is a
+          # credential, and the token is removed by name as well.
+          GIT_SAID=$(grep -E '^(fatal|error|remote):' /tmp/sx-clone-out | tail -n 5)
+          [ -n "$GIT_SAID" ] || GIT_SAID=$(tail -n 5 /tmp/sx-clone-out)
+          [ -n "${GITHUB_TOKEN:-}" ] && GIT_SAID="${GIT_SAID//"$GITHUB_TOKEN"/***}"
+          GIT_SAID=$(printf '%s' "$GIT_SAID" | sed -E 's#(https?://)[^/@[:space:]]+@#\1#g')
+          while IFS= read -r l; do [ -n "$l" ] && log "git: $l" error; done <<< "$GIT_SAID"
+          rm -f /tmp/sx-clone-out
+          fail "Could not download your code. If the repository is private, give Symplax access (Apps, New app, Adjust GitHub App permissions), then redeploy."
+        fi
+        rm -f /tmp/sx-clone-out
+        # <<< sx-clone
         cd repo
         git fetch --depth 1 origin "$COMMIT_SHA" >/dev/null 2>&1 && git checkout -q "$COMMIT_SHA" 2>/dev/null || true
+        # The clone saved the address with the token in .git/config.
+        git remote set-url origin "$REPO_URL"
         REPO_ROOT="$PWD"
         cd "${ROOT_PATH:-.}"
         SHORT_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "${COMMIT_SHA:0:7}")
         log "Cloned at commit $SHORT_SHA"
+        # `COPY . .` would carry .git into the image: the token the clone saved in
+        # .git/config, and the whole history, which a static site then serves to
+        # anyone who asks for it. The commit is known, so nothing needs it now.
+        rm -rf "$REPO_ROOT/.git"
 
         # A Dockerfile that lives somewhere other than the build context.
         #
@@ -185,7 +241,7 @@ phases:
           # Fargate builder's generate_dockerfile(), minus Kaniko hacks: BuildKit runs
           # Alpine/musl natively so bases are used as-is and Rust builds multi-stage.
           log "No Dockerfile found — figuring out what you're building..."
-          DETECTED=$(python3 - . <<'PYEOF'
+          DETECTED=$(python3 -I - . <<'PYEOF'
         import json, os, re, sys
 
         src = sys.argv[1]
@@ -803,7 +859,7 @@ phases:
         set --
         if [ -n "${BUILD_ARGS_JSON:-}" ]; then
           SX_AF=/tmp/sx-build-args
-          SX_NAMES=$(python3 - "$SX_AF" <<'PYEOF'
+          SX_NAMES=$(python3 -I - "$SX_AF" <<'PYEOF'
         import json,os,re,shlex,sys
         try:
             a=json.loads(os.environ.get('BUILD_ARGS_JSON') or '{}')
@@ -851,7 +907,7 @@ phases:
         # exist in the image at all.
         if [ -n "${BUILD_SECRETS_JSON:-}" ]; then
           SX_ENV_FILE=/tmp/sx-build-env
-          SX_SECRET_NAMES=$(python3 - "$SX_ENV_FILE" <<'SECEOF'
+          SX_SECRET_NAMES=$(python3 -I - "$SX_ENV_FILE" <<'SECEOF'
         import json, os, re, shlex, sys
 
         raw = os.environ.get('BUILD_SECRETS_JSON') or ''
@@ -920,7 +976,7 @@ phases:
 
         DSTART=""; DBUILD=""; META_PATH=".symplax-meta.json"
         if [ -f "$META_PATH" ]; then
-          IFS=$'\n' read -r DSTART DBUILD <<< "$(python3 -c "
+          IFS=$'\n' read -r DSTART DBUILD <<< "$(python3 -I -c "
         import json,sys
         try:
             d=json.load(open(sys.argv[1]))
@@ -947,6 +1003,9 @@ phases:
           --cache-to "type=registry,ref=$CACHE:app-$DEPLOYMENT_ID,mode=max,image-manifest=true,oci-mediatypes=true" \
           --push --progress=plain 2>&1 | build_log_filter
         BUILD_RC=${PIPESTATUS[0]}
+        # The highest memory BuildKit's container reached, where the kernel keeps it.
+        PEAK=$(docker exec buildx_buildkit_sx0 sh -c 'cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes' 2>/dev/null | tr -dc '0-9')
+        if [ -n "$PEAK" ]; then log "Peak build memory: $((PEAK / 1048576)) MB"; else log "Peak build memory: not available"; fi
         [ "$BUILD_RC" -ne 0 ] && fail "Docker build failed (exit $BUILD_RC)"
 
         rm -f /tmp/sx-build-env

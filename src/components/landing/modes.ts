@@ -7,11 +7,9 @@ export type ModeId = 'self-hosted' | 'cloud' | 'apps';
 export const MODE_IDS: ModeId[] = ['self-hosted', 'cloud', 'apps'];
 export const DEFAULT_MODE: ModeId = 'cloud';
 
-/**
- * Flip to true the day the repository is public. Until then the page must not say "open source":
- * anyone can click through and find a 404.
- */
-export const REPO_PUBLIC = false;
+/** The page says "open source" and links the code only while this is true. */
+export const REPO_PUBLIC = true;
+export const REPO_URL = 'https://github.com/symplax/symplax';
 
 /** Set once the visitor has been shown the choice between the ways in, so the menu stops pulsing. */
 export const MODE_SEEN_KEY = 'symplax-mode-seen';
