@@ -23,7 +23,8 @@ def check(name, cond, detail=''):
 def done():
     print('\n%d passed, %d failed' % (passed, len(failures))); sys.exit(1 if failures else 0)
 
-check('the agent is 2.1.56 or later', bool(re.search(r"VERSION   = '2\.1\.(5[6-9]|[6-9]\d)'", SRC)))
+check('the agent is 2.1.56 or later',
+      tuple(map(int, re.search(r"VERSION   = '([0-9.]+)'", SRC).group(1).split('.'))) >= (2, 1, 56))
 block = re.search(r"^def pg_enable_ssl\(.*?(?=^def set_db_port_access)", SRC, re.S | re.M)
 check('the SSL helper is in the agent', bool(block))
 provision = SRC[SRC.index("elif atype == 'provision_database':"):SRC.index("elif atype == 'set_database_public_access':")]

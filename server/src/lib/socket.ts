@@ -4,6 +4,7 @@ import { Client as SshClient } from 'ssh2';
 import { prisma } from './prisma';
 import { decrypt } from './encryption';
 import { verifyToken } from './jwt';
+import { logStreamCommand } from './log-stream-command';
 import {
   serverWhereForUser,
   serverWhereForAdmin,
@@ -141,6 +142,13 @@ export const initSocket = (server: HttpServer) => {
     const userId: string = socket.data.userId;
     console.log(`[Socket.io] Client connected: ${socket.id} (user ${userId})`);
 
+    // Handlers read fields straight off what arrives, and one that throws takes the whole
+    // API down with it. A message of the wrong shape is dropped before it reaches them.
+    socket.use(([event, payload], next) => {
+      const room = event === 'subscribe' || event === 'unsubscribe';
+      if (room ? typeof payload === 'string' : typeof payload === 'object' && payload !== null) next();
+    });
+
     // ── Room subscriptions ──────────────────────────────────────────────────
     socket.on('subscribe', async (room: string) => {
       if (typeof room !== 'string' || !room) return;
@@ -165,8 +173,10 @@ export const initSocket = (server: HttpServer) => {
       container: string;
       tail?: number;
     }) => {
-      if (!serverId || !container) {
-        socket.emit('log-stream-error', { error: 'serverId and container are required' });
+      // Built here, before anything else, so a name that is not a container name goes no further.
+      const cmd = logStreamCommand(container, tail);
+      if (!serverId || !cmd) {
+        socket.emit('log-stream-error', { error: 'A server and a valid container name are required' });
         return;
       }
 
@@ -205,11 +215,6 @@ export const initSocket = (server: HttpServer) => {
         activeStreams.set(key, cleanup);
 
         conn.on('ready', () => {
-          // 0 is valid , means "no history, only new lines". Clamp non-zero values between 10–5000.
-          const rawTail = Number(tail);
-          const safeTail = rawTail === 0 ? 0 : Math.min(Math.max(rawTail || 200, 10), 5000);
-          const cmd = `docker logs -f --tail ${safeTail} --timestamps ${container} 2>&1`;
-
           conn.exec(cmd, (err, stream) => {
             if (err) {
               socket.emit('log-stream-error', { error: `Exec error: ${err.message}` });

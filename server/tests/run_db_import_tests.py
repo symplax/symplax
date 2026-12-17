@@ -36,7 +36,8 @@ branch = re.search(r"^        elif atype in \('db_migrate_probe', 'db_migrate_co
 check('the agent handles both import actions', bool(branch))
 body = branch.group(1) if branch else ''
 check('the source address is never logged or put on a command line', 'print(' not in body and "payload.get('sourceUrl')" in body)
-check('the agent is 2.1.54 or later', bool(re.search(r"VERSION   = '2\.1\.(5[4-9]|[6-9]\d)'", SRC)))
+check('the agent is 2.1.54 or later',
+      tuple(map(int, re.search(r"VERSION   = '([0-9.]+)'", SRC).group(1).split('.'))) >= (2, 1, 54))
 
 helpers = re.search(r"^# ── importing a database from elsewhere.*?(?=^def stopped_containers_to_remove)", SRC, re.S | re.M)
 redis_restore = re.search(r"^def restore_redis_rdb\(.*?(?=^def |^# ──)", SRC, re.S | re.M)

@@ -15,6 +15,7 @@ import { isTeamMember, databaseWhereForUser, databaseWhereForDeveloper, mayViewD
 import { stripDatabaseSecrets } from '../lib/server-sanitize';
 import { audit } from '../lib/audit';
 import { waitForServerAction } from '../lib/server-actions';
+import { withoutStatusLine } from '../lib/psql-output';
 import {
   mongoListCollections,
   mongoGetDocuments,
@@ -374,7 +375,7 @@ async function pgQueryViaAgent(
   username: string,
   password: string,
   query: string
-): Promise<{ ok: true; rows: any[]; columns: string[] } | { ok: false; error: string }> {
+): Promise<{ ok: true; rows: any[]; columns: string[]; commandTag?: string } | { ok: false; error: string }> {
   const action = await prisma.serverAction.create({
     data: {
       serverId: db.serverId,
@@ -394,7 +395,8 @@ async function pgQueryViaAgent(
   if (!outcome.ok) return { ok: false, error: outcome.error };
 
   const result = outcome.result || {};
-  return { ok: true, rows: result.rows ?? [], columns: result.columns ?? [] };
+  const { rows, columns, status } = withoutStatusLine(query, result.rows ?? [], result.columns ?? []);
+  return { ok: true, rows, columns, commandTag: status };
 }
 
 /**
@@ -701,11 +703,11 @@ router.post('/:id/query', assertDatabaseServerNotLocked, async (req: AuthRequest
       await cacheDelPattern(`db-schema:${req.user!.userId}:${req.params.id}:*`);
     }
 
-    // commandTag and durationMs are gone: psql --csv reports neither, so they
-    // are omitted rather than invented. The UI already treats both as optional.
+    // commandTag only for a write that returned nothing to show. durationMs is left out: psql --csv reports none.
     return res.json({
       rows: outcome.rows,
       columns: outcome.columns,
+      commandTag: outcome.columns.length ? undefined : outcome.commandTag,
       rowCount: outcome.rows.length,
     });
   } catch (err: any) {
@@ -819,6 +821,7 @@ router.get('/:id/postgres/schema/:table', async (req: AuthRequest, res) => {
           JOIN information_schema.key_column_usage kcu
             ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
           WHERE tc.constraint_type = 'PRIMARY KEY'
+            AND tc.table_schema = c.table_schema
             AND tc.table_name = '${tableName}' AND kcu.column_name = c.column_name
         ) AS is_primary_key,
         EXISTS (
@@ -826,6 +829,7 @@ router.get('/:id/postgres/schema/:table', async (req: AuthRequest, res) => {
           JOIN information_schema.key_column_usage kcu
             ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
           WHERE tc.constraint_type = 'FOREIGN KEY'
+            AND tc.table_schema = c.table_schema
             AND tc.table_name = '${tableName}' AND kcu.column_name = c.column_name
         ) AS is_foreign_key
        FROM information_schema.columns c
@@ -1505,6 +1509,13 @@ async function importTarget(req: AuthRequest): Promise<{ error: string; status: 
   let parsed: URL;
   try { parsed = new URL(raw.replace(/^mongodb\+srv:/i, 'mongodb:')); } catch { return { error: 'That address could not be read. Check it for spaces or a missing part.', status: 400 }; }
   if (!parsed.hostname) return { error: 'The address has no host.', status: 400 };
+  // Copying a database onto itself drops each table and then copies what is left. Its own password is the sign:
+  // no other database was given it.
+  let given = parsed.password;
+  try { given = decodeURIComponent(given); } catch { /* a bare % in it: compare it as typed */ }
+  if (given === decrypt(db.password)) {
+    return { error: "That is this database's own address. Paste the address of your old database.", status: 400 };
+  }
   // redis-cli only knows redis:// and rediss://.
   const sourceUrl = raw.replace(/^valkey:\/\//i, 'redis://');
   return { db, sourceUrl };

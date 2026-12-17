@@ -26,7 +26,8 @@ def done():
     print('\n%d passed, %d failed' % (passed, len(failures))); sys.exit(1 if failures else 0)
 
 # ── the agent is wired to use it ─────────────────────────────────────────────
-check('the agent is 2.1.57 or later', bool(re.search(r"VERSION   = '2\.1\.(5[7-9]|[6-9]\d)'", SRC)))
+check('the agent is 2.1.57 or later',
+      tuple(map(int, re.search(r"VERSION   = '([0-9.]+)'", SRC).group(1).split('.'))) >= (2, 1, 57))
 deploy = SRC[SRC.index("elif atype == 'app_pull_deploy':"):SRC.index("elif atype == 'app_rollback':")]
 rollback = SRC[SRC.index("elif atype == 'app_rollback':"):SRC.index("elif atype == 'app_update_domain':")]
 check('a background deploy asks for no port', "if not app_port and not payload.get('background'):" in deploy)

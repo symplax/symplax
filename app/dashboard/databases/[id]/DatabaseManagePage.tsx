@@ -347,6 +347,9 @@ function PgTableList({
 }
 
 // ── PostgreSQL table view ─────────────────────────────────────────────────────
+// A yes from the database arrives as the letter t.
+const isYes = (value: unknown) => value === true || value === 't' || value === 'true';
+
 function PgTableView({ dbId, table, onRowCountChange }: { dbId: string; table: TableRow; onRowCountChange?: (delta: number) => void }) {
   const [columns, setColumns] = useState<Column[]>([]);
   const [result, setResult] = useState<QueryResult | null>(null);
@@ -367,7 +370,8 @@ function PgTableView({ dbId, table, onRowCountChange }: { dbId: string; table: T
   const [deleteConfirmRow, setDeleteConfirmRow] = useState<{ index: number; row: Record<string, string> } | null>(null);
   const [deletingRow, setDeletingRow] = useState<number | null>(null);
 
-  const pkCol = columns.find((c) => c.is_primary_key === 'true' || (c.is_primary_key as any) === true)?.column_name;
+  // Every column of the primary key: psql answers t, not true.
+  const pkCols = columns.filter((c) => isYes(c.is_primary_key)).map((c) => c.column_name);
 
   // CSV export
   const downloadCSV = () => {
@@ -394,32 +398,29 @@ function PgTableView({ dbId, table, onRowCountChange }: { dbId: string; table: T
 
   const cancelEdit = () => { setEditingRow(null); setEditValues({}); };
 
-  const rowWhere = (row: Record<string, string>) => {
-    if (pkCol && row[pkCol] !== undefined) {
-      const pkMeta = colMeta(pkCol);
-      const isNumPk = ['int4', 'int8'].includes(pkMeta?.udt_name ?? '');
-      const pkVal = isNumPk ? row[pkCol] : `'${String(row[pkCol]).replace(/'/g, "''")}'`;
-      return `"${pkCol}" = ${pkVal}`;
-    }
-    // fallback: use ctid (PostgreSQL physical row id)
-    return `ctid = '${row['ctid']}'`;
-  };
+  const literal = (value: unknown) => `'${String(value).replace(/'/g, "''")}'`;
+
+  // One row and no other: by its primary key, or else by ctid, its place in the table, which moves when it is updated.
+  const rowWhere = (row: Record<string, string>) =>
+    pkCols.length && pkCols.every((c) => row[c] !== null && row[c] !== undefined)
+      ? pkCols.map((c) => `"${c}" = ${literal(row[c])}`).join(' AND ')
+      : `ctid = ${literal(row['ctid'])}`;
+
+  const STALE = 'This row changed since it was loaded, so nothing was done. Refresh and try again.';
 
   const apiBase = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api').replace(/\/api\/?$/, '');
   const authHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${typeof window !== 'undefined' ? localStorage.getItem('token') : ''}` };
 
   const saveEdit = async (rowIndex: number, row: Record<string, string>) => {
-    const setClauses = Object.entries(editValues)
-      .filter(([k]) => k !== pkCol && k !== 'ctid')
-      .map(([k, v]) => {
-        const meta = colMeta(k);
-        const isNum = ['int4', 'int8', 'float4', 'float8', 'numeric', 'bool'].includes(meta?.udt_name ?? '');
-        return `"${k}" = ${v === '' ? 'NULL' : isNum ? v : `'${v.replace(/'/g, "''")}'`}`;
-      }).join(', ');
-    if (!setClauses) return;
+    // Only what was actually typed over is written, so the other values stay exactly as they are.
+    const changed = Object.entries(editValues)
+      .filter(([k, v]) => k !== 'ctid' && !pkCols.includes(k) && v !== String(row[k] ?? ''));
+    if (!changed.length) { cancelEdit(); return; }
+    const setClauses = changed.map(([k, v]) => `"${k}" = ${v === '' ? 'NULL' : literal(v)}`).join(', ');
+    setQueryError(null);
 
     // Exit edit mode immediately with optimistic values
-    const optimisticRow = { ...row, ...editValues };
+    const optimisticRow = { ...row, ...Object.fromEntries(changed) };
     setResult((prev) => prev ? { ...prev, rows: prev.rows.map((r, i) => i === rowIndex ? optimisticRow : r) } : prev);
     cancelEdit();
     setSavingRow(rowIndex);
@@ -427,16 +428,19 @@ function PgTableView({ dbId, table, onRowCountChange }: { dbId: string; table: T
     try {
       const res = await fetch(`${apiBase}/api/databases/${dbId}/query`, {
         method: 'POST', headers: authHeaders,
-        body: JSON.stringify({ query: `UPDATE "${table.table_schema}"."${table.table_name}" SET ${setClauses} WHERE ${rowWhere(row)} RETURNING *` }),
+        body: JSON.stringify({ query: `UPDATE "${table.table_schema}"."${table.table_name}" SET ${setClauses} WHERE ${rowWhere(row)} RETURNING ctid, *` }),
       });
       const data = await res.json();
       if (!res.ok) {
         setResult((prev) => prev ? { ...prev, rows: prev.rows.map((r, i) => i === rowIndex ? row : r) } : prev);
         setQueryError(data.error || 'Update failed');
       } else if (data.rows?.length > 0) {
-        // Patch with the actual row returned by the server (preserves ctid + server-computed values)
-        const serverRow = { ctid: row.ctid, ...data.rows[0] };
+        // The row as the database now has it, at its new place (ctid).
+        const serverRow = data.rows[0];
         setResult((prev) => prev ? { ...prev, rows: prev.rows.map((r, i) => i === rowIndex ? serverRow : r) } : prev);
+      } else {
+        setResult((prev) => prev ? { ...prev, rows: prev.rows.map((r, i) => i === rowIndex ? row : r) } : prev);
+        setQueryError(STALE);
       }
     } catch {
       setResult((prev) => prev ? { ...prev, rows: prev.rows.map((r, i) => i === rowIndex ? row : r) } : prev);
@@ -451,22 +455,22 @@ function PgTableView({ dbId, table, onRowCountChange }: { dbId: string; table: T
     // Optimistic remove
     setResult((prev) => prev ? { ...prev, rows: prev.rows.filter((_, i) => i !== rowIndex), rowCount: Math.max(0, (prev.rowCount ?? 1) - 1) } : prev);
     onRowCountChange?.(-1);
+    const putBack = (message: string) => {
+      setResult((prev) => prev ? { ...prev, rows: [...prev.rows.slice(0, rowIndex), row, ...prev.rows.slice(rowIndex)], rowCount: (prev.rowCount ?? 0) + 1 } : prev);
+      onRowCountChange?.(1);
+      setQueryError(message);
+    };
+    setQueryError(null);
     try {
       const res = await fetch(`${apiBase}/api/databases/${dbId}/query`, {
         method: 'POST', headers: authHeaders,
-        body: JSON.stringify({ query: `DELETE FROM "${table.table_schema}"."${table.table_name}" WHERE ${rowWhere(row)}` }),
+        body: JSON.stringify({ query: `DELETE FROM "${table.table_schema}"."${table.table_name}" WHERE ${rowWhere(row)} RETURNING 1 AS deleted` }),
       });
-      if (!res.ok) {
-        const data = await res.json();
-        // Revert on failure
-        setResult((prev) => prev ? { ...prev, rows: [...prev.rows.slice(0, rowIndex), row, ...prev.rows.slice(rowIndex)], rowCount: (prev.rowCount ?? 0) + 1 } : prev);
-        onRowCountChange?.(1);
-        setQueryError(data.error || 'Delete failed');
-      }
+      const data = await res.json();
+      if (!res.ok) putBack(data.error || 'Delete failed');
+      else if (!data.rows?.length) putBack(STALE);
     } catch {
-      setResult((prev) => prev ? { ...prev, rows: [...prev.rows.slice(0, rowIndex), row, ...prev.rows.slice(rowIndex)], rowCount: (prev.rowCount ?? 0) + 1 } : prev);
-      onRowCountChange?.(1);
-      setQueryError('Delete failed');
+      putBack('Delete failed');
     }
     setDeletingRow(null);
   };
@@ -541,7 +545,7 @@ function PgTableView({ dbId, table, onRowCountChange }: { dbId: string; table: T
       const isNum = ['int4', 'int8', 'float4', 'float8', 'numeric', 'bool'].includes(c.udt_name);
       return isNum ? v : `'${v.replace(/'/g, "''")}'`;
     }).join(', ');
-    const q = `INSERT INTO "${table.table_schema}"."${table.table_name}" (${colNames}) VALUES (${vals}) RETURNING *`;
+    const q = `INSERT INTO "${table.table_schema}"."${table.table_name}" (${colNames}) VALUES (${vals}) RETURNING ctid, *`;
     setAddLoading(true);
     try {
       const res = await fetch(`${apiBase}/api/databases/${dbId}/query`, {
@@ -858,7 +862,7 @@ function PgTableView({ dbId, table, onRowCountChange }: { dbId: string; table: T
                       <th key={col} onClick={() => handleSort(col)}
                         className="cursor-pointer border-b border-r border-border px-3 py-2 text-left font-semibold text-muted-foreground hover:bg-accent transition-colors whitespace-nowrap select-none">
                         <div className="flex items-center gap-1.5">
-                          {(meta?.is_foreign_key === 'true' || (meta?.is_foreign_key as any) === true) && (
+                          {isYes(meta?.is_foreign_key) && (
                             <span title="Foreign Key"><Link2 className="h-3 w-3 text-blue-400" /></span>
                           )}
                           <span>{col}</span>
@@ -884,7 +888,7 @@ function PgTableView({ dbId, table, onRowCountChange }: { dbId: string; table: T
                     }`}>
                       {result.columns.filter((col) => !hiddenCols.has(col) && col !== 'ctid').map((col) => (
                         <td key={col} className="border-r border-border/30 px-3 py-1.5 font-mono">
-                          {isEditing && col !== pkCol && col !== 'ctid' ? (
+                          {isEditing && !pkCols.includes(col) && col !== 'ctid' ? (
                             colMeta(col)?.udt_name === 'bool' ? (
                               <select value={editValues[col] ?? ''}
                                 onChange={(e) => setEditValues(p => ({ ...p, [col]: e.target.value }))}
@@ -1019,8 +1023,8 @@ function PgTableView({ dbId, table, onRowCountChange }: { dbId: string; table: T
         onOpenChange={(v) => { if (!v) setDeleteConfirmRow(null); }}
         onConfirm={() => { if (deleteConfirmRow) deleteRow(deleteConfirmRow.index, deleteConfirmRow.row); }}
         title="Delete row?"
-        description={pkCol && deleteConfirmRow
-          ? `Permanently delete the row where ${pkCol} = ${String(deleteConfirmRow.row[pkCol])}. This cannot be undone.`
+        description={pkCols.length && deleteConfirmRow
+          ? `Permanently delete the row where ${pkCols.map((c) => `${c} = ${String(deleteConfirmRow.row[c])}`).join(' and ')}. This cannot be undone.`
           : 'Permanently delete this row. This cannot be undone.'}
         confirmText={deletingRow !== null ? 'Deleting…' : 'Delete'}
         variant="danger"

@@ -189,8 +189,15 @@ export class GitHubService {
     return data;
   }
 
-  /** Detect backend folders */
-  static async detectBackendFolders(accessToken: string, owner: string, repo: string) {
+  /**
+   * Detect backend folders.
+   *
+   * `branchName` is the branch being deployed. Without it the repository's
+   * default branch is scanned, which is wrong the moment someone picks another
+   * branch: a folder that only exists there was never offered, and one that was
+   * deleted there still was.
+   */
+  static async detectBackendFolders(accessToken: string, owner: string, repo: string, branchName?: string) {
     const octokit = new Octokit({ auth: accessToken });
 
     const backendIndicators = [
@@ -238,8 +245,7 @@ export class GitHubService {
     try {
       // One recursive tree call finds EVERY deployable folder at any depth,
       // instead of a shallow, capped-at-10 per-directory scan.
-      const { data: repoInfo } = await octokit.rest.repos.get({ owner, repo });
-      const branch = repoInfo.default_branch;
+      const branch = branchName || (await octokit.rest.repos.get({ owner, repo })).data.default_branch;
       const { data: branchInfo } = await octokit.rest.repos.getBranch({ owner, repo, branch });
       const treeSha = branchInfo.commit.commit.tree.sha;
       const { data: treeResp } = await octokit.rest.git.getTree({
@@ -308,7 +314,7 @@ export class GitHubService {
         detected.filter((d) => d.hasDockerfile).slice(0, 20).map(async (d) => {
           try {
             const dfPath = d.path === '.' ? 'Dockerfile' : `${d.path}/Dockerfile`;
-            const { data } = await octokit.rest.repos.getContent({ owner, repo, path: dfPath });
+            const { data } = await octokit.rest.repos.getContent({ owner, repo, path: dfPath, ref: branch });
             if (!Array.isArray(data) && (data as any).content) {
               const content = Buffer.from((data as any).content, 'base64').toString('utf8');
               const m = content.match(/^\s*EXPOSE\s+(\d+)/im);
@@ -324,7 +330,7 @@ export class GitHubService {
         detected.filter((d) => d.language === 'Node').slice(0, 20).map(async (d) => {
           try {
             const pjPath = d.path === '.' ? 'package.json' : `${d.path}/package.json`;
-            const { data } = await octokit.rest.repos.getContent({ owner, repo, path: pjPath });
+            const { data } = await octokit.rest.repos.getContent({ owner, repo, path: pjPath, ref: branch });
             if (!Array.isArray(data) && (data as any).content) {
               const pkg = JSON.parse(Buffer.from((data as any).content, 'base64').toString('utf8'));
               const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
@@ -362,7 +368,7 @@ export class GitHubService {
     } catch (e) {
       // Fallback: shallow root-only scan if the tree API is unavailable/truncated.
       try {
-        const { data: rootContents } = await octokit.rest.repos.getContent({ owner, repo, path: '' });
+        const { data: rootContents } = await octokit.rest.repos.getContent({ owner, repo, path: '', ...(branchName ? { ref: branchName } : {}) });
         if (!Array.isArray(rootContents)) return [];
         const names = rootContents.map((i) => i.name);
         return names.some((n) => backendIndicators.includes(n))

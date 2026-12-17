@@ -12,7 +12,7 @@ MAX_FILE_BYTES = 512 * 1024  # 512 KB
 # Mutable - updated in-memory when rotate_agent_secret action is processed
 _current_secret = SECRET
 
-VERSION   = '2.1.74' # apps no longer serve .git or .env, old configs included (2.1.71: nothing in a request becomes a command: a volume path from a Dockerfile can no longer run on the server, and every value is checked or quoted (2.1.70: CPU load no longer counts time spent waiting on the disk as busy, and is averaged since the previous report instead of read from half a second (2.1.69: a container with no address (Docker 29 says invalid IP) never reaches nginx, and servers where it did are repaired; queries work on MariaDB 11; a long address no longer stops nginx; deleting one app no longer breaks another's install (2.1.68: two certificate requests that arrive together now take turns (2.1.67: the login banner links to this install's own dashboard, not symplax.com; a scan no longer offers Symplax's own containers for adoption (2.1.66: a certificate waits for a running certbot)))))
+VERSION   = '2.1.106' # a backup that did not save is reported as failed on every engine, and a restore looks at the backup before it removes anything (2.1.105: a Postgres restore replaces the whole database or changes nothing, and a backup that did not finish is reported as failed (2.1.74: apps no longer serve .git or .env, old configs included (2.1.71: nothing in a request becomes a command: a volume path from a Dockerfile can no longer run on the server, and every value is checked or quoted (2.1.70: CPU load no longer counts time spent waiting on the disk as busy, and is averaged since the previous report instead of read from half a second (2.1.69: a container with no address (Docker 29 says invalid IP) never reaches nginx, and servers where it did are repaired; queries work on MariaDB 11; a long address no longer stops nginx; deleting one app no longer breaks another's install (2.1.68: two certificate requests that arrive together now take turns (2.1.67: the login banner links to this install's own dashboard, not symplax.com; a scan no longer offers Symplax's own containers for adoption (2.1.66: a certificate waits for a running certbot)))))))
 
 # HTTP statuses that mean "still starting up", not "wrong endpoint". The deploy
 # health check treats a mismatched status as terminal after 3 attempts, which is
@@ -1345,6 +1345,296 @@ def write_app_nginx(conf_path, domains, container_ip, app_port, redirects=None):
     os.system('nginx -t && nginx -s reload')
 
 
+# Postgres restore. The backup is loaded into an emptied database, all as one transaction: either all of it happens
+# or none of it. Piping it into the database as it stood kept whatever had been added since, left old rows as they
+# were wherever a newer table pointed at them, and still called that a success.
+# This runs first. Extensions go before schemas (their own cannot be dropped while they are there), and public is
+# made again the way Postgres makes it.
+PG_EMPTY_FOR_RESTORE = '''
+BEGIN;
+SET LOCAL lock_timeout = '60s';
+SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid();
+DO $empty$
+DECLARE item record;
+BEGIN
+  PERFORM lo_unlink(oid) FROM pg_largeobject_metadata;
+  FOR item IN SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' LOOP
+    EXECUTE format('DROP EXTENSION IF EXISTS %I CASCADE', item.extname);
+  END LOOP;
+  FOR item IN SELECT nspname FROM pg_namespace WHERE left(nspname, 3) <> 'pg_' AND nspname <> 'information_schema' LOOP
+    EXECUTE format('DROP SCHEMA %I CASCADE', item.nspname);
+  END LOOP;
+  CREATE SCHEMA public;
+  COMMENT ON SCHEMA public IS 'standard public schema';
+  GRANT USAGE ON SCHEMA public TO PUBLIC;
+  IF current_setting('server_version_num')::int < 150000 THEN
+    GRANT CREATE ON SCHEMA public TO PUBLIC;
+  ELSE
+    ALTER SCHEMA public OWNER TO pg_database_owner;
+  END IF;
+END
+$empty$;
+'''
+
+def unpack_backup(zip_name, path):
+    import gzip
+    try:
+        with gzip.open(zip_name, 'rb') as packed, open(path, 'wb') as out:
+            shutil.copyfileobj(packed, out)
+    except (OSError, EOFError):
+        raise Exception('This backup is damaged, so nothing was changed.')
+
+def backup_ends_with(path, sign_off, at_end=False):
+    # Reads the whole file, so a damaged one is found here too and not half way through a restore.
+    import gzip
+    tail = b''
+    try:
+        with gzip.open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(1 << 20), b''):
+                tail = (tail + chunk)[-4096:]
+    except (OSError, EOFError):
+        return False
+    return tail.endswith(sign_off) if at_end else sign_off in tail
+
+def mysql_user_for_backups(container_name, client, db_user, db_pass):
+    # Root sees everything in the database, including procedures root made, which the app's user may not read.
+    # Its password is the database's own. Where someone has changed it, the app's user is used as before.
+    env = dict(os.environ)
+    login = []
+    if db_pass:
+        env['MYSQL_PWD'] = str(db_pass)
+        login = ['-e', 'MYSQL_PWD']
+    r = subprocess.run(['docker', 'exec'] + login + [container_name, client, '-u', 'root', '-e', 'select 1'], capture_output=True, timeout=30, env=env)
+    return 'root' if r.returncode == 0 else db_user
+
+def pg_dump_is_whole(path):
+    # pg_dump signs off at the end of the file. One without that was cut short, and must not replace anything.
+    import gzip
+    tail = b''
+    with gzip.open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            tail = (tail + chunk)[-4096:]
+    return b'PostgreSQL database dump complete' in tail
+
+def without_its_own_transactions(lines):
+    # pg_dump puts large objects inside a BEGIN and COMMIT of their own. Left in, that COMMIT saves the restore half
+    # way through. Only those two lines, only in that section: table rows and function bodies are left alone.
+    section, copying = b'', False
+    for line in lines:
+        text = line.rstrip()
+        if copying:
+            copying = text != bytes([92, 46])
+        elif text.startswith(b'-- ') and b'; Type: ' in text:
+            section = text.split(b'; Type: ', 1)[1].split(b';', 1)[0]
+        elif section == b'TABLE DATA' and text.startswith(b'COPY ') and text.endswith(b'FROM stdin;'):
+            copying = True
+        elif section == b'BLOBS' and text in (b'BEGIN;', b'COMMIT;'):
+            continue
+        yield line
+
+def pg_feed(command, env, chunks, said, seconds=300):
+    # Hands psql a script. None when all of it ran, or else the first thing it said was wrong.
+    with open(said, 'wb') as log:
+        psql = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log, env=env)
+    timer = threading.Timer(seconds, psql.kill)
+    timer.start()
+    sent = False
+    try:
+        for chunk in chunks:
+            psql.stdin.write(chunk)
+        psql.stdin.close()
+        sent = True
+    except BrokenPipeError:
+        pass  # psql stopped at an error; what it said is read below
+    except BaseException:
+        psql.kill()
+        raise
+    finally:
+        try:
+            psql.stdin.close()
+        except OSError:
+            pass  # it has gone; nothing left to hand it
+        psql.wait()
+        timer.cancel()
+    if psql.returncode == 0 and sent:
+        return None
+    with open(said, 'rb') as log:
+        lines = log.read()[-20000:].decode('utf-8', 'replace').splitlines()
+    return ([line for line in lines if 'ERROR' in line] or lines[-1:] or ['it took too long'])[0]
+
+# What belongs to the database itself and not to anything in it, so no backup carries it: its settings, who may
+# connect to it, its connection limit and its comment. SOURCE and TARGET are names already checked to be plain.
+PG_CARRY_OVER = '''
+DO $carry$
+DECLARE src record; item record; acl record; setting text; value text;
+BEGIN
+  SELECT oid, datacl, datdba, datconnlimit, shobj_description(oid, 'pg_database') AS note INTO src FROM pg_database WHERE datname = 'SOURCE';
+  FOR item IN SELECT setrole, unnest(setconfig) AS pair FROM pg_db_role_setting WHERE setdatabase = src.oid LOOP
+    setting := split_part(item.pair, '=', 1);
+    value := substr(item.pair, length(setting) + 2);
+    IF setting NOT IN ('search_path', 'temp_tablespaces', 'local_preload_libraries', 'session_preload_libraries') THEN
+      value := quote_literal(value);
+    END IF;
+    IF item.setrole = 0 THEN
+      EXECUTE format('ALTER DATABASE %I SET %s TO %s', 'TARGET', setting, value);
+    ELSE
+      EXECUTE format('ALTER ROLE %I IN DATABASE %I SET %s TO %s', pg_get_userbyid(item.setrole), 'TARGET', setting, value);
+    END IF;
+  END LOOP;
+  IF src.datacl IS NOT NULL THEN
+    EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', 'TARGET');
+    FOR acl IN SELECT * FROM aclexplode(src.datacl) WHERE grantee <> src.datdba LOOP
+      EXECUTE format('GRANT %s ON DATABASE %I TO %s %s', acl.privilege_type, 'TARGET',
+        CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(acl.grantee)) END,
+        CASE WHEN acl.is_grantable THEN 'WITH GRANT OPTION' ELSE '' END);
+    END LOOP;
+  END IF;
+  EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT %s', 'TARGET', src.datconnlimit);
+  IF src.note IS NOT NULL THEN
+    EXECUTE format('COMMENT ON DATABASE %I IS %L', 'TARGET', src.note);
+  END IF;
+END
+$carry$;
+'''
+
+def restore_postgres(container_name, db_user, db_name, db_pass, zip_name):
+    import gzip
+    if not pg_dump_is_whole(zip_name):
+        raise Exception('This backup is incomplete, so nothing was changed.')
+    env = dict(os.environ)
+    # Writes are allowed for this one session, for a database that was paused at its storage limit.
+    env['PGOPTIONS'] = '-c default_transaction_read_only=off -c client_min_messages=warning'
+    login = ['-e', 'PGOPTIONS']
+    if db_pass:
+        env['PGPASSWORD'] = db_pass
+        login += ['-e', 'PGPASSWORD']
+    said = zip_name + '.psql.log'
+
+    def psql(database, chunks):
+        command = ['docker', 'exec', '-i'] + login + [container_name, 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-U', db_user, '-d', database, '-f', '-']
+        return pg_feed(command, env, chunks, said)
+
+    def in_one_transaction():
+        yield PG_EMPTY_FOR_RESTORE.encode()
+        with gzip.open(zip_name, 'rb') as f:
+            yield from without_its_own_transactions(f)
+        # Only now, with the whole backup handed over. Stopped anywhere before this, nothing is kept.
+        yield bytes([10]) + b'COMMIT;' + bytes([10])
+
+    try:
+        why = psql(db_name, in_one_transaction())
+        # One transaction holds a lock on everything it drops and makes, and a Postgres has only so many. A database
+        # with around a thousand tables does not fit, so it is loaded beside the old one instead.
+        if why and 'out of shared memory' in why:
+            why = restore_postgres_beside(container_name, db_user, db_name, env, login, zip_name, psql)
+        if why:
+            raise Exception('The restore stopped and your data is as it was. ' + why[:200])
+    finally:
+        if os.path.exists(said):
+            os.remove(said)
+
+def restore_postgres_beside(container_name, db_user, db_name, env, login, zip_name, psql):
+    # Loads the backup into a new database and, only once all of it is in, gives that database the old one's name.
+    # Nothing has happened to the old one until then. Returns None, or why it stopped.
+    import gzip
+    loading, before = db_name[:50] + '_sx_loading', db_name[:50] + '_sx_before'
+    # Renaming a database is done from another one.
+    home = 'template1' if db_name == 'postgres' else 'postgres'
+
+    def run_sql(database, text):
+        return psql(database, [text.encode()])
+
+    def drop(name):
+        return run_sql(home, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '" + name + "';"
+                       + ' DROP DATABASE IF EXISTS "' + name + '";')
+
+    def load():
+        with gzip.open(zip_name, 'rb') as f:
+            yield from f
+
+    asked = subprocess.run(['docker', 'exec'] + login + [container_name, 'psql', '-X', '-A', '-t', '-U', db_user, '-d', home, '-c',
+        "SELECT pg_get_userbyid(datdba), pg_encoding_to_char(encoding), datcollate, datctype FROM pg_database WHERE datname = '" + db_name + "'"],
+        capture_output=True, text=True, timeout=60, env=env)
+    made = asked.stdout.strip().split('|')
+    if asked.returncode != 0 or len(made) != 4 or any(chr(39) in part or chr(34) in part for part in made):
+        return 'The database could not be read: ' + asked.stderr[:150]
+    owner, encoding, collate, ctype = made
+
+    why = drop(loading) or drop(before) or run_sql(home,
+        'CREATE DATABASE "' + loading + '" TEMPLATE template0 OWNER "' + owner + '" ENCODING ' + chr(39) + encoding + chr(39)
+        + ' LC_COLLATE ' + chr(39) + collate + chr(39) + ' LC_CTYPE ' + chr(39) + ctype + chr(39) + ';')
+    if why:
+        return why
+    swapped = False
+    try:
+        why = psql(loading, load()) or run_sql(loading, PG_CARRY_OVER.replace('SOURCE', db_name).replace('TARGET', loading))
+        if why:
+            return why
+        # Both renames or neither. An app that reconnects in between makes it wait, so it is tried a few times.
+        swap = ("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname IN ('" + db_name + "', '" + loading + "') AND pid <> pg_backend_pid();"
+                + ' BEGIN; ALTER DATABASE "' + db_name + '" RENAME TO "' + before + '";'
+                + ' ALTER DATABASE "' + loading + '" RENAME TO "' + db_name + '"; COMMIT;')
+        for attempt in range(5):
+            why = run_sql(home, swap)
+            if not why:
+                swapped = True
+                break
+            time.sleep(2)
+        return why
+    finally:
+        drop(before if swapped else loading)
+
+def redis_rdb_is_whole(path):
+    # A snapshot starts with its name and ends with an end mark and an 8 byte checksum.
+    if os.path.getsize(path) < 18:
+        return False
+    with open(path, 'rb') as f:
+        head = f.read(6)
+        f.seek(-9, 2)
+        mark = f.read(1)
+    return (head.startswith(b'REDIS') or head == b'VALKEY') and mark == bytes([255])
+
+def save_redis_rdb(container_name, db_pass, rdb_path):
+    # Has Redis or Valkey write a fresh snapshot and copies it out. Raises unless it really did.
+    cli = _redis_cli(container_name)
+    env = dict(os.environ)
+    auth = []
+    if db_pass:
+        env['REDISCLI_AUTH'] = str(db_pass)
+        auth = ['-e', 'REDISCLI_AUTH']
+
+    def say(*args):
+        r = subprocess.run(['docker', 'exec'] + auth + [container_name, cli] + list(args), capture_output=True, text=True, timeout=30, env=env)
+        if r.returncode != 0:
+            raise Exception('Redis did not answer: ' + (r.stderr or r.stdout).strip()[:200])
+        return r.stdout.strip()
+
+    def saving():
+        reply = say('INFO', 'persistence')
+        state = dict(line.strip().split(':', 1) for line in reply.splitlines() if ':' in line)
+        if 'rdb_bgsave_in_progress' not in state:
+            raise Exception('Redis did not answer: ' + reply[:200])
+        return state
+
+    deadline = time.monotonic() + 300
+    while True:
+        reply = say('BGSAVE')
+        if reply.startswith('Background saving started'):
+            break
+        # Another save or rewrite is running: wait for it, then ask again
+        if time.monotonic() > deadline or not ('in progress' in reply or 'child process' in reply):
+            raise Exception('Redis would not save a snapshot: ' + reply[:200])
+        time.sleep(2)
+    while saving()['rdb_bgsave_in_progress'] != '0':
+        if time.monotonic() > deadline:
+            raise Exception('Redis did not finish saving its snapshot in time.')
+        time.sleep(1)
+    if saving().get('rdb_last_bgsave_status') != 'ok':
+        raise Exception('Redis could not write its snapshot. Check that the server has free disk space and memory.')
+    r = subprocess.run(['docker', 'cp', container_name + ':/data/dump.rdb', rdb_path], capture_output=True, text=True, timeout=120)
+    if r.returncode != 0 or not redis_rdb_is_whole(rdb_path):
+        raise Exception('The snapshot could not be copied out of the database. ' + r.stderr.strip()[:200])
+
 def restore_redis_rdb(container_name, rdb_path):
     # Puts an RDB file in place of a Redis or Valkey container's data and restarts it.
     subprocess.run(['docker', 'stop', container_name], capture_output=True, timeout=30)
@@ -1367,22 +1657,31 @@ def restore_redis_rdb(container_name, rdb_path):
             shell=True, capture_output=True, text=True, timeout=10
         )
         target = src_inspect.stdout.strip()
+    # The new files are written beside the old ones and only then take their place, so a full disk or a failed
+    # copy leaves the data as it was.
     rebuild = (
+        'set -e; trap "rm -rf /d/appendonlydir.new /d/dump.rdb.new" EXIT; '
         'OWNER=$(stat -c "%u:%g" /d 2>/dev/null || echo 999:1000); '
-        'rm -rf /d/appendonlydir; mkdir -p /d/appendonlydir; '
-        'cp /in.rdb /d/appendonlydir/appendonly.aof.1.base.rdb; '
-        ': > /d/appendonlydir/appendonly.aof.1.incr.aof; '
-        'echo "file appendonly.aof.1.base.rdb seq 1 type b" > /d/appendonlydir/appendonly.aof.manifest; '
-        'echo "file appendonly.aof.1.incr.aof seq 1 type i" >> /d/appendonlydir/appendonly.aof.manifest; '
-        'cp /in.rdb /d/dump.rdb; '
-        'chown -R "$OWNER" /d/appendonlydir /d/dump.rdb'
+        'rm -rf /d/appendonlydir.new; mkdir -p /d/appendonlydir.new; '
+        'cp /in.rdb /d/appendonlydir.new/appendonly.aof.1.base.rdb; '
+        ': > /d/appendonlydir.new/appendonly.aof.1.incr.aof; '
+        'echo "file appendonly.aof.1.base.rdb seq 1 type b" > /d/appendonlydir.new/appendonly.aof.manifest; '
+        'echo "file appendonly.aof.1.incr.aof seq 1 type i" >> /d/appendonlydir.new/appendonly.aof.manifest; '
+        'cp /in.rdb /d/dump.rdb.new; '
+        'chown -R "$OWNER" /d/appendonlydir.new /d/dump.rdb.new; '
+        'rm -rf /d/appendonlydir; mv /d/appendonlydir.new /d/appendonlydir; mv /d/dump.rdb.new /d/dump.rdb'
     )
-    if target:
-        subprocess.run(
+    try:
+        if not target:
+            raise Exception('Could not find where this database keeps its data, so nothing was changed.')
+        r = subprocess.run(
             f"docker run --rm -v {shlex.quote(target)}:/d -v {shlex.quote(rdb_path)}:/in.rdb:ro alpine sh -c '{rebuild}'",
-            shell=True, timeout=120
+            shell=True, capture_output=True, text=True, timeout=120
         )
-    subprocess.run(['docker', 'start', container_name], capture_output=True, timeout=30)
+        if r.returncode != 0:
+            raise Exception('The restore stopped and your data is as it was. ' + r.stderr.strip()[-200:])
+    finally:
+        subprocess.run(['docker', 'start', container_name], capture_output=True, timeout=30)
 
 # ── importing a database from elsewhere ──────────────────────────────────────
 # Copies an outside database (Railway, Supabase, Neon, Render, anywhere) into a
@@ -3757,8 +4056,8 @@ bantime = 3600
                 if engine == 'POSTGRES':
                     _env = {**os.environ, 'PGPASSWORD': db_pass} if db_pass else dict(os.environ)
                     _pgflag = '-e PGPASSWORD ' if db_pass else ''
-                    cmd = f'docker exec {_pgflag}{container_name} pg_dump -U {db_user} --clean --if-exists {db_name} | gzip > {zip_name}'
-                    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=300, env=_env)
+                    cmd = f'set -o pipefail; docker exec {_pgflag}{container_name} pg_dump -U {db_user} --clean --if-exists {db_name} | gzip > {zip_name}'
+                    result = subprocess.run(cmd, shell=True, executable='/bin/bash', capture_output=True, text=True, timeout=300, env=_env)
                     if result.returncode != 0:
                         raise Exception(f'pg_dump failed: {result.stderr[:200]}')
                 elif engine == 'MONGODB':
@@ -3795,18 +4094,21 @@ bantime = 3600
                     # "$MONGOPASS" is expanded by the shell from the env value, so the
                     # password is never part of the command text (no injection / no breakage).
                     auth_args = f'-u {db_user} -p "$MONGOPASS" --authenticationDatabase admin' if db_user else ''
-                    cmd = f'mongodump {auth_args} --host 127.0.0.1 --port {host_port} --db {db_name} --archive | gzip > {zip_name}'
-                    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=300, env=_env)
+                    # pipefail: without it only gzip's result is seen, and a dump that died is saved as a good backup
+                    cmd = f'set -o pipefail; mongodump {auth_args} --host 127.0.0.1 --port {host_port} --db {db_name} --archive | gzip > {zip_name}'
+                    result = subprocess.run(cmd, shell=True, executable='/bin/bash', capture_output=True, text=True, timeout=300, env=_env)
                     if result.returncode != 0:
                         raise Exception(f'mongodump failed: {result.stderr[:300]}')
                 elif engine in ('MYSQL', 'MARIADB'):
                     _env = {**os.environ, 'MYSQL_PWD': db_pass} if db_pass else dict(os.environ)
                     _myflag = '-e MYSQL_PWD ' if db_pass else ''
                     dump_bin = 'mariadb-dump' if engine == 'MARIADB' else 'mysqldump'
-                    cmd = f"docker exec {_myflag}{container_name} {dump_bin} -u {db_user} --single-transaction --routines --triggers {db_name} | gzip > {zip_name}"
-                    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=300, env=_env)
+                    who = mysql_user_for_backups(container_name, 'mariadb' if engine == 'MARIADB' else 'mysql', db_user, db_pass)
+                    cmd = f"set -o pipefail; docker exec {_myflag}{container_name} {dump_bin} -u {who} --single-transaction --routines --triggers {db_name} | gzip > {zip_name}"
+                    result = subprocess.run(cmd, shell=True, executable='/bin/bash', capture_output=True, text=True, timeout=300, env=_env)
                     if result.returncode != 0:
-                        raise Exception(f'{dump_bin} failed: {result.stderr[:300]}')
+                        # The end of what it said: a harmless warning comes first, the reason it stopped comes last
+                        raise Exception(f'{dump_bin} failed: {result.stderr[-300:]}')
                 elif engine == 'CLICKHOUSE':
                     # Native BACKUP writes to the 'backups' disk declared in config.d at
                     # provision time - it produces its own .zip, no extra gzip needed.
@@ -3825,23 +4127,15 @@ bantime = 3600
                     subprocess.run(f'docker cp {container_name}:/var/lib/clickhouse/backups/{backup_file} {zip_name}', shell=True, check=True, timeout=60)
                     subprocess.run(f'docker exec {container_name} rm -f /var/lib/clickhouse/backups/{backup_file}', shell=True, timeout=30)
                 else:
-                    # Redis: trigger BGSAVE then poll LASTSAVE until it changes
-                    auth_args = f'-a {shlex.quote(str(db_pass))}' if db_pass else ''
-                    def redis_cmd(c):
-                        r = subprocess.run(f'docker exec {container_name} redis-cli {auth_args} {c}', shell=True, capture_output=True, text=True, timeout=30)
-                        return r.stdout.strip()
-                    lastsave_before = redis_cmd('LASTSAVE')
-                    redis_cmd('BGSAVE')
-                    for _ in range(60):  # poll up to 60s
-                        time.sleep(1)
-                        if redis_cmd('LASTSAVE') != lastsave_before:
-                            break
-                    subprocess.run(f'docker cp {container_name}:/data/dump.rdb /tmp/dbbackup_{backup_id}.rdb', shell=True, timeout=60)
-                    subprocess.run(f'gzip -c /tmp/dbbackup_{backup_id}.rdb > {zip_name}', shell=True, timeout=60)
+                    rdb_path = f'/tmp/dbbackup_{backup_id}.rdb'
                     try:
-                        os.remove(f'/tmp/dbbackup_{backup_id}.rdb')
-                    except:
-                        pass
+                        save_redis_rdb(container_name, db_pass, rdb_path)
+                        import gzip
+                        with open(rdb_path, 'rb') as source, gzip.open(zip_name, 'wb') as packed:
+                            shutil.copyfileobj(source, packed)
+                    finally:
+                        if os.path.exists(rdb_path):
+                            os.remove(rdb_path)
 
                 size = os.path.getsize(zip_name)
                 upload_file(upload_url, zip_name)
@@ -3882,12 +4176,7 @@ bantime = 3600
                 fetch_backup(download_url, zip_name)
 
                 if engine == 'POSTGRES':
-                    _env = {**os.environ, 'PGPASSWORD': db_pass} if db_pass else dict(os.environ)
-                    _pgflag = '-e PGPASSWORD ' if db_pass else ''
-                    cmd = f'zcat {zip_name} | docker exec -i {_pgflag}{container_name} psql -U {db_user} {db_name}'
-                    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=300, env=_env)
-                    if result.returncode != 0:
-                        raise Exception(f'psql restore failed: {result.stderr[:200]}')
+                    restore_postgres(container_name, db_user, db_name, db_pass, zip_name)
                 elif engine == 'MONGODB':
                     if subprocess.run(['which', 'mongorestore'], capture_output=True).returncode != 0:
                         _arch = subprocess.run(['uname', '-m'], capture_output=True, text=True, timeout=5).stdout.strip() or 'x86_64'
@@ -3918,45 +4207,66 @@ bantime = 3600
                     host_port = port_out.splitlines()[0].split(':')[-1].strip() if port_out else '27017'
                     _env = {**os.environ, 'MONGOPASS': db_pass}
                     auth_args = f'-u {db_user} -p "$MONGOPASS" --authenticationDatabase admin' if db_user else ''
-                    cmd = f'zcat {zip_name} | mongorestore {auth_args} --host 127.0.0.1 --port {host_port} --archive --drop'
-                    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=300, env=_env)
+                    # A finished archive ends with four bytes of 255. mongorestore drops each collection before it
+                    # loads it, so a cut off one must not get that far.
+                    if not backup_ends_with(zip_name, bytes([255]) * 4, at_end=True):
+                        raise Exception('This backup is incomplete, so nothing was changed.')
+                    cmd = f'set -o pipefail; zcat {zip_name} | mongorestore {auth_args} --host 127.0.0.1 --port {host_port} --archive --drop'
+                    result = subprocess.run(cmd, shell=True, executable='/bin/bash', capture_output=True, text=True, timeout=300, env=_env)
                     if result.returncode != 0:
-                        raise Exception(f'mongorestore failed: {result.stderr[:300]}')
+                        raise Exception(f'The restore stopped part way, so some collections may already be replaced. {result.stderr[-200:]}')
                 elif engine in ('MYSQL', 'MARIADB'):
                     _env = {**os.environ, 'MYSQL_PWD': db_pass} if db_pass else dict(os.environ)
                     _myflag = '-e MYSQL_PWD ' if db_pass else ''
                     mysql_bin = 'mariadb' if engine == 'MARIADB' else 'mysql'
-                    cmd = f"zcat {zip_name} | docker exec -i {_myflag}{container_name} {mysql_bin} -u {db_user} {db_name}"
-                    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=300, env=_env)
+                    if not backup_ends_with(zip_name, b'-- Dump completed'):
+                        raise Exception('This backup is incomplete, so nothing was changed.')
+                    who = mysql_user_for_backups(container_name, mysql_bin, db_user, db_pass)
+                    cmd = f"set -o pipefail; zcat {zip_name} | docker exec -i {_myflag}{container_name} {mysql_bin} -u {who} {db_name}"
+                    result = subprocess.run(cmd, shell=True, executable='/bin/bash', capture_output=True, text=True, timeout=300, env=_env)
                     if result.returncode != 0:
-                        raise Exception(f'{mysql_bin} restore failed: {result.stderr[:300]}')
+                        # MySQL cannot undo a restore that stops half way, so say what state things are in
+                        raise Exception(f'The restore stopped part way, so some tables may already be replaced. {result.stderr[-200:]}')
                 elif engine == 'CLICKHOUSE':
                     # RESTORE DATABASE refuses to run into a non-empty database, so drop
                     # and let RESTORE recreate it. db_name is already regex-validated above.
                     _ch_user = db_user or 'default'
                     restore_file = f'ch_restore_{backup_id}.zip'
                     subprocess.run(f'docker cp {zip_name} {container_name}:/var/lib/clickhouse/backups/{restore_file}', shell=True, check=True, timeout=60)
-                    drop_cmd = (
-                        f"docker exec {container_name} clickhouse-client --user {_ch_user} --password {shlex.quote(str(db_pass))} "
-                        f"--query \\"DROP DATABASE IF EXISTS {db_name}\\""
-                    )
-                    subprocess.run(drop_cmd, shell=True, capture_output=True, text=True, timeout=60)
-                    restore_cmd = (
-                        f"docker exec {container_name} clickhouse-client --user {_ch_user} --password {shlex.quote(str(db_pass))} "
-                        f"--query \\"RESTORE DATABASE {db_name} FROM Disk('backups', '{restore_file}')\\""
-                    )
-                    result = subprocess.run(restore_cmd, shell=True, capture_output=True, text=True, timeout=300)
-                    subprocess.run(f'docker exec {container_name} rm -f /var/lib/clickhouse/backups/{restore_file}', shell=True, timeout=30)
-                    if result.returncode != 0:
-                        raise Exception(f'ClickHouse RESTORE failed: {result.stderr[:300] or result.stdout[:300]}')
+                    def ch(query, seconds=300):
+                        command = (
+                            f"docker exec {container_name} clickhouse-client --user {_ch_user} --password {shlex.quote(str(db_pass))} "
+                            f'--query "{query}"'
+                        )
+                        r = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=seconds)
+                        return '' if r.returncode == 0 else (r.stderr or r.stdout)[:300]
+
+                    # RESTORE will not run into a database that has tables, so the old one has to go first. The
+                    # backup is loaded into a spare database before that, to know that it does load.
+                    trial = f'{db_name}_sx_trial'
+                    try:
+                        ch(f"DROP DATABASE IF EXISTS {trial} SYNC", 60)
+                        why = ch(f"RESTORE DATABASE {db_name} AS {trial} FROM Disk('backups', '{restore_file}')")
+                        ch(f"DROP DATABASE IF EXISTS {trial} SYNC", 60)
+                        if why:
+                            raise Exception('The restore stopped and your data is as it was. ' + why[:200])
+                        why = ch(f"DROP DATABASE IF EXISTS {db_name} SYNC", 60)
+                        why = why or ch(f"RESTORE DATABASE {db_name} FROM Disk('backups', '{restore_file}')")
+                        if why:
+                            raise Exception('ClickHouse RESTORE failed, so restore again: ' + why[:200])
+                    finally:
+                        subprocess.run(f'docker exec {container_name} rm -f /var/lib/clickhouse/backups/{restore_file}', shell=True, timeout=30)
                 else:
                     rdb_path = f'/tmp/dbrestore_{backup_id}.rdb'
-                    subprocess.run(f'zcat {zip_name} > {rdb_path}', shell=True, timeout=60)
-                    restore_redis_rdb(container_name, rdb_path)
                     try:
-                        os.remove(rdb_path)
-                    except:
-                        pass
+                        unpack_backup(zip_name, rdb_path)
+                        # Looked at before anything is touched: this file is about to replace the data
+                        if not redis_rdb_is_whole(rdb_path):
+                            raise Exception('This backup is not a complete snapshot, so nothing was changed.')
+                        restore_redis_rdb(container_name, rdb_path)
+                    finally:
+                        if os.path.exists(rdb_path):
+                            os.remove(rdb_path)
 
                 api_post('/agent/action-result', {
                     'serverId': SERVER_ID, 'actionId': aid,

@@ -1014,13 +1014,22 @@ router.post('/action-result', async (req: Request, res: Response) => {
                 error: data.result?.message || data.message || 'Unknown error',
               });
 
-              const { event, log } = await DeploymentEventEmitter.emitProductEvent(
-                updatedDeployment.activeExecutionId || 'ssl-fail-' + appId,
-                'FAILED',
-                `SSL Activation Failed: ${data.result?.message || data.message || 'Unknown error'}`
-              );
-              io.to(`deployment-${appId}`).emit(`deployment-event-${appId}`, event);
-              io.to(`deployment-${appId}`).emit(`deployment-log-${appId}`, log);
+              // HTTPS failing is not the deploy failing: the app was already live when this was asked. Sent as a
+              // FAILED step it turned the page red and marked the deploy as failed. It is a line in the log, where
+              // the agent has usually already put one of its own.
+              const executionId = updatedDeployment.activeExecutionId;
+              if (executionId) {
+                const already = await prisma.deploymentLog.findFirst({
+                  where: { executionId, message: { startsWith: 'EVENT:SSL:Failed' }, timestamp: { gt: new Date(Date.now() - 60_000) } },
+                  select: { id: true },
+                });
+                if (!already) {
+                  const log = await prisma.deploymentLog.create({
+                    data: { executionId, level: 'info', message: `EVENT:SSL:Failed - ${data.result?.message || data.message || 'Unknown error'}` },
+                  });
+                  io.to(`deployment-${appId}`).emit(`deployment-log-${appId}`, log);
+                }
+              }
             }
           } catch (e) {
             console.error('[Socket] Failed to broadcast SSL failure', e);

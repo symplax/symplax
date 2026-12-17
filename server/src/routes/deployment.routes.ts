@@ -40,6 +40,8 @@ import { currentApiKey } from '../lib/request-context';
 import { cacheGet, cacheSet } from '../lib/cache';
 import { backupBucketFor, backupUploadUrl, backupDownloadUrl, backupRestoreUrl, deleteBackupObject, assertRestorableOn } from '../lib/backup-store';
 import { runtimeEnvVars } from '../lib/runtime-env';
+import { cleanBranch } from '../lib/app-settings';
+import { restartContainerName } from '../lib/app-container';
 
 const router = Router();
 
@@ -1369,13 +1371,19 @@ router.post('/:id/restart', assertDeploymentServerNotLocked, async (req: AuthReq
       return res.status(400).json({ error: 'Only deployed apps can be restarted' });
     }
 
+    // An imported app's container keeps its own name.
+    const containerName = restartContainerName(deployment as any);
+    if (!containerName) {
+      return res.status(409).json({ error: 'We do not know which container this app runs in, so it was not restarted.' });
+    }
+
     const action = await prisma.serverAction.create({
       data: {
         serverId: deployment.serverId,
         type: 'app_restart',
         payload: {
           appId: deployment.id,
-          containerName: `symplax_app_${deployment.id}`,
+          containerName,
         },
         status: 'pending',
       },
@@ -1661,7 +1669,15 @@ router.post('/:id/rollback', assertDeploymentServerNotLocked, async (req: AuthRe
 // Update deployment configuration
 router.patch('/:id', assertDeploymentServerNotLocked, async (req: AuthRequest, res) => {
   try {
-    const { publicPort, domain, rootPath, dockerfilePath, port, envVars, volumes, healthCheckPath, healthCheckStatus, startCommand, buildCommand, buildTimeKeys, redirectWww } = req.body;
+    const { publicPort, domain, rootPath, dockerfilePath, port, envVars, volumes, healthCheckPath, healthCheckStatus, startCommand, buildCommand, buildTimeKeys, redirectWww, branch } = req.body;
+
+    // It reaches `git clone` on the build machine.
+    let branchToStore: string | undefined;
+    if (branch !== undefined) {
+      const cleaned = cleanBranch(branch);
+      if (!cleaned) return res.status(400).json({ error: 'That branch name has characters we cannot use.' });
+      branchToStore = cleaned;
+    }
 
     // Normalised through the same function as rootPath, which matters for more
     // than tidiness: it resolves '..' and clamps at the repository root, so a
@@ -1708,6 +1724,10 @@ router.patch('/:id', assertDeploymentServerNotLocked, async (req: AuthRequest, r
       return res.status(404).json({ error: 'Deployment not found' });
     }
 
+    if (branchToStore !== undefined && !existing.gitUrl) {
+      return res.status(400).json({ error: 'This app is not built from a repository, so it has no branch.' });
+    }
+
     if (existing.background && ((domain !== undefined && domain !== null && domain !== '') || (port !== undefined && port !== null) || (publicPort !== undefined && publicPort !== null))) {
       return res.status(400).json({ error: 'A background app serves no website, so it has no domain or port.' });
     }
@@ -1733,6 +1753,7 @@ router.patch('/:id', assertDeploymentServerNotLocked, async (req: AuthRequest, r
           ? { domainSetAt: new Date(), sslLastAttemptAt: null, sslLastError: null, sslStuckSince: null, sslStuckAlertedAt: null, sslExpiryAlertedAt: null }
           : {}),
         redirectWww: redirectWww !== undefined ? redirectWww : undefined,
+        branch: branchToStore,
         rootPath: rootPath !== undefined ? normalizeRootPath(String(rootPath)) : undefined,
         dockerfilePath: normalizedDockerfilePath,
         port: port !== undefined ? port : undefined,

@@ -67,7 +67,8 @@ check('and no cleanup goes around it', SRC.count("'image', 'prune'") == 1 and 'd
 check('the action that pruned volumes, and with them a stopped database\'s data, is gone', "atype == 'system_prune'" not in SRC and 'volume prune' not in SRC)
 start = branch('start_database')
 check('starting a database reports failure when docker could not start it', 'returncode == 0' in start and "'failed'" in start)
-check('the agent is 2.1.50 or later', bool(re.search(r"VERSION   = '2\.1\.(5\d|[6-9]\d)'", SRC)))
+check('the agent is 2.1.50 or later',
+      tuple(map(int, re.search(r"VERSION   = '([0-9.]+)'", SRC).group(1).split('.'))) >= (2, 1, 50))
 
 m = re.search(r"^def stopped_containers_to_remove\(keep\):\n.*?(?=^def )", SRC, re.S | re.M)
 check('the selection is one function the action calls', bool(m))

@@ -236,6 +236,28 @@ export function GitHubRepoSelector({ onSelect, hideRootPath }: GitHubRepoSelecto
     }
   };
 
+  // The folders live on a branch, so picking another branch asks again. Answers that arrive after a newer pick are
+  // dropped, so a slow scan of the old branch cannot overwrite the new one.
+  const scanSeq = useRef(0);
+  const handleBranchChange = async (branch: string) => {
+    setSelectedBranch(branch);
+    if (!selectedRepo || hideRootPath || branch === selectedBranch) return;
+    const seq = ++scanSeq.current;
+    setScanning(true);
+    try {
+      const folders = await apiCall(`/github/repos/${selectedRepo.full_name}/scan?branch=${encodeURIComponent(branch)}`);
+      if (seq !== scanSeq.current || !Array.isArray(folders)) return;
+      // A folder taken from the old list that this branch does not have is no longer a choice.
+      const value = (p: any) => (p.path === '.' ? '' : p.path);
+      if (suggestedPaths.some((p) => value(p) === rootPath) && !folders.some((p: any) => value(p) === rootPath)) setRootPath('');
+      setSuggestedPaths(folders);
+    } catch (error) {
+      console.error('Failed to scan the branch:', error);
+    } finally {
+      if (seq === scanSeq.current) setScanning(false);
+    }
+  };
+
   const filteredRepos = repos.filter((r) =>
     r.full_name.toLowerCase().includes(search.toLowerCase())
   );
@@ -414,7 +436,7 @@ export function GitHubRepoSelector({ onSelect, hideRootPath }: GitHubRepoSelecto
           <Label className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
             Deployment Branch
           </Label>
-          <Select value={selectedBranch} onValueChange={setSelectedBranch}>
+          <Select value={selectedBranch} onValueChange={handleBranchChange}>
             <SelectTrigger className="w-full">
               <div className="flex items-center">
                 <GitBranch className="mr-2 h-4 w-4" />

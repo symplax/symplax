@@ -312,7 +312,9 @@ router.get('/repos/:owner/:repo/scan', authenticate, async (req: AuthRequest, re
       return res.status(401).json({ error: 'GitHub not connected' });
     }
 
-    const folders = await GitHubService.detectBackendFolders(resolved.token, owner, repo);
+    // The branch being deployed; without one the default branch is scanned.
+    const branch = typeof req.query.branch === 'string' && req.query.branch ? req.query.branch : undefined;
+    const folders = await GitHubService.detectBackendFolders(resolved.token, owner, repo, branch);
     res.json(folders);
   } catch (error: any) {
     if (error.name === 'InstallationRevokedError') {
