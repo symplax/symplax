@@ -58,6 +58,14 @@ export async function agentAuth(req: Request, res: Response, next: NextFunction)
       return res.status(401).json({ error: 'Unauthorized agent: missing server identity' });
     }
 
+    // Every route reads the server from the body, the query or the path, but the signature is checked for this one id.
+    // So all of them must name the same server: otherwise any server's agent could sign as itself and ask for another
+    // server's actions (an Apps pool server's carry other accounts' secrets) or report results for them.
+    const named = [req.body?.serverId, req.query?.serverId, serverIdFromPath].filter((v) => v !== undefined && v !== null && v !== '');
+    if (named.some((v) => v !== serverId)) {
+      return res.status(403).json({ error: 'Unauthorized agent: the request names a different server' });
+    }
+
     const server = await prisma.server.findUnique({
       where: { id: serverId },
       select: { id: true, agentSecret: true },
@@ -76,6 +84,7 @@ export async function agentAuth(req: Request, res: Response, next: NextFunction)
       if (!legacySecret || legacySecret !== process.env.AGENT_SECRET) {
         return res.status(401).json({ error: 'Unauthorized agent' });
       }
+      res.locals.agentServerId = server.id;
       return next();
     }
 
@@ -126,6 +135,8 @@ export async function agentAuth(req: Request, res: Response, next: NextFunction)
       return res.status(401).json({ error: 'Unauthorized agent: malformed signature' });
     }
 
+    // The server this request is from, for routes that act on an app, database or cron job by its own id.
+    res.locals.agentServerId = server.id;
     return next();
   } catch (err) {
     console.error('[AgentAuth] Middleware error:', err);

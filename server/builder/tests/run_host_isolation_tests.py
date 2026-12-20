@@ -73,7 +73,8 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(config, 'w') as f:
         f.write('[url "file://%s"]\n\tinsteadOf = https://x-access-token:%s@example.invalid/r.git\n'
                 '\tinsteadOf = %s\n' % (origin, token, url))
-    env = dict(os.environ, REPO_URL=url, GITHUB_TOKEN=token, COMMIT_SHA='HEAD',
+    # SX_TMP is set near the top of the real script, before this section: the build's own temp folder.
+    env = dict(os.environ, REPO_URL=url, GITHUB_TOKEN=token, COMMIT_SHA='HEAD', SX_TMP=tmp,
                GIT_CONFIG_GLOBAL=config, GIT_CONFIG_NOSYSTEM='1')
     script = 'log(){ :; }\nfail(){ echo "$1"; exit 1; }\n' + clone
     out = subprocess.run(['bash', '-c', script], cwd=tmp, env=env, capture_output=True, text=True)

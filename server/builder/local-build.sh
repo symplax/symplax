@@ -104,7 +104,7 @@ docker buildx build . \
   --label symplax.local=1 \
   --load --progress=plain 2>&1 | build_log_filter
 BUILD_RC=${PIPESTATUS[0]}
-rm -f /tmp/sx-build-env
+rm -f "$SX_TMP/sx-build-env"
 if [ "$BUILD_RC" -ne 0 ]; then
   # The builder's container is what the kernel stops when the cap is reached.
   if [ "$(docker inspect -f '{{.State.OOMKilled}}' "buildx_buildkit_${SX_BUILDER}0" 2>/dev/null)" = "true" ] || [ "$BUILD_RC" -eq 137 ]; then

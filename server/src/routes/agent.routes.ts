@@ -1143,6 +1143,26 @@ router.post('/action-result', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * Whether the server this request was signed as (agentAuth) may report on this app, database or action: it is on that
+ * server, or that server was given an action for it (a build server builds apps that run on another server). Without
+ * this, any server's agent could write logs, events and states into another account's app or database by its id.
+ */
+async function agentMayReport(res: Response, kind: 'deployment' | 'database' | 'action', id: string, ownerServerId: string | null | undefined): Promise<boolean> {
+  const serverId = String(res.locals.agentServerId ?? '');
+  if (!serverId) return false;
+  if (ownerServerId === serverId) return true;
+  if (kind === 'action') return false;
+  const keys = kind === 'deployment' ? ['appId', 'deploymentId'] : ['databaseId'];
+  const given = await prisma.serverAction.findFirst({
+    where: { serverId, OR: keys.map((key) => ({ payload: { path: [key], equals: id } })) },
+    select: { id: true },
+  });
+  return !!given;
+}
+
+const NOT_YOURS = { success: false, message: 'This server may not report on that' };
+
 router.post('/deployment-logs', async (req: Request, res: Response) => {
   try {
 
@@ -1156,8 +1176,9 @@ router.post('/deployment-logs', async (req: Request, res: Response) => {
     // Get activeExecutionId
     const deployment = await prisma.deployment.findUnique({
       where: { id: deploymentId },
-      select: { id: true, activeExecutionId: true },
+      select: { id: true, activeExecutionId: true, serverId: true },
     });
+    if (deployment && !(await agentMayReport(res, 'deployment', deploymentId, deployment.serverId))) return res.status(403).json(NOT_YOURS);
 
     if (deployment) {
       // Save and emit log
@@ -1222,8 +1243,9 @@ router.post('/deployment-logs', async (req: Request, res: Response) => {
       // Handle server actions
       const action = await prisma.serverAction.findUnique({
         where: { id: deploymentId },
-        select: { id: true },
+        select: { id: true, serverId: true },
       });
+      if (action && !(await agentMayReport(res, 'action', deploymentId, action.serverId))) return res.status(403).json(NOT_YOURS);
 
       if (action) {
         const acLog = await (prisma as any).serverActionLog.create({
@@ -1264,8 +1286,9 @@ router.post('/deployment-event', async (req: Request, res: Response) => {
 
     const deployment = await prisma.deployment.findUnique({
       where: { id: deploymentId },
-      select: { activeExecutionId: true, port: true, releaseCommand: true },
+      select: { activeExecutionId: true, port: true, releaseCommand: true, serverId: true },
     });
+    if (deployment && !(await agentMayReport(res, 'deployment', deploymentId, deployment.serverId))) return res.status(403).json(NOT_YOURS);
 
     const execId = deployment?.activeExecutionId;
 
@@ -1367,6 +1390,8 @@ router.post('/database-log', agentAuth, async (req: Request, res: Response) => {
   try {
     const { databaseId, message, status } = req.body;
     if (!databaseId || !message) return res.status(400).json({ success: false });
+    const target = await prisma.database.findUnique({ where: { id: String(databaseId) }, select: { serverId: true } });
+    if (target && !(await agentMayReport(res, 'database', String(databaseId), target.serverId))) return res.status(403).json(NOT_YOURS);
 
     const io = getIO();
     io.to(`database-${databaseId}`).emit('database-log', { databaseId, message, status });
@@ -1401,6 +1426,7 @@ router.post('/cron-log', agentAuth, async (req: Request, res: Response) => {
 
     const job = await prisma.cronJob.findUnique({ where: { id: jobId } });
     if (!job) return res.status(404).json({ error: 'Cron job not found' });
+    if (job.serverId !== res.locals.agentServerId) return res.status(403).json({ error: 'This server may not report on that cron job' });
 
     const run = await prisma.cronJobRun.create({
       data: {

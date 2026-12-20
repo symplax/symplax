@@ -32,6 +32,22 @@ export function sharedSection(script: string, name: string): string {
   return lines.slice(start + 1, end).join('\n');
 }
 
+/**
+ * The first lines of every local build. This build's own temp folder, so builds running side by side (an Apps server
+ * builds for several accounts at once) never share a file: the build's secrets and log spool live here. Inside the
+ * agent's work folder (root-only, removed by the agent even if the build is killed) when there is one, and removed
+ * on exit as well (the buildspec's EXIT trap).
+ */
+export const LOCAL_BUILD_PREAMBLE = [
+  'set -uo pipefail',
+  'SX_TMP=$(mktemp -d "${PWD%/*}/sx-tmp.XXXXXX" 2>/dev/null || mktemp -d) || { echo "Could not make a temp folder" >&2; exit 1; }',
+  'chmod 700 "$SX_TMP"',
+  'export SX_TMP',
+  'TMPDIR="$SX_TMP"; export TMPDIR',
+  // Lets the shared steps tell a build on a server (no link out of the repository) from one on CodeBuild.
+  'SX_LOCAL_BUILD=1; export SX_LOCAL_BUILD',
+];
+
 let cached: string | null = null;
 
 export function localBuildScript(builderDir = BUILDER_DIR): string {
@@ -41,7 +57,7 @@ export function localBuildScript(builderDir = BUILDER_DIR): string {
   if (typeof script !== 'string') throw new Error('The buildspec has no build commands');
   const tail = readFileSync(join(builderDir, 'local-build.sh'), 'utf8').replace(/^#!.*\n/, '');
   const assembled = [
-    'set -uo pipefail',
+    ...LOCAL_BUILD_PREAMBLE,
     sharedSection(script, 'callbacks'),
     sharedSection(script, 'prepare'),
     tail,

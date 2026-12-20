@@ -23,8 +23,11 @@ phases:
         # Lines are spooled and sent in batches by a background shipper, about once
         # a second. Sending each one and waiting for the reply took about half a
         # second a line from here, which was most of a long build's time.
-        LOG_SPOOL=/tmp/sx-log-spool
-        LOG_STOP=/tmp/sx-log-stop
+        # Temp files go in a folder of this build's own. On a server that builds for several accounts at once, a shared
+        # /tmp name let one build read another's secrets and logs. CodeBuild runs one build per machine and keeps /tmp.
+        SX_TMP="${SX_TMP:-/tmp}"
+        LOG_SPOOL="$SX_TMP/sx-log-spool"
+        LOG_STOP="$SX_TMP/sx-log-stop"
         LOG_DIRECT=0
         : > "$LOG_SPOOL"; rm -f "$LOG_STOP"
         # Each line carries the millisecond it was printed. Sent a second's
@@ -46,7 +49,7 @@ phases:
             sleep 0.1  # lets a write that opened the old file before the move finish
           fi
           # Up to 200 lines a request. A batch that could not be sent stays for the next round.
-          python3 -I - "$batch" "$EXECUTION_ID" > /tmp/sx-log-bodies <<'PY'
+          python3 -I - "$batch" "$EXECUTION_ID" > "$SX_TMP/sx-log-bodies" <<'PY'
         import json, sys
         rows = []
         for raw in open(sys.argv[1], encoding='utf-8', errors='replace'):
@@ -65,7 +68,7 @@ phases:
             printf '%s' "$body" | curl -s -f --max-time 20 -X POST -H "Content-Type: application/json" \
               -H "x-build-token: ${BUILD_TOKEN}" --data-binary @- \
               "${SYMPLAX_API_URL}/api/builds/log" >/dev/null 2>&1 || ok=0
-          done < /tmp/sx-log-bodies
+          done < "$SX_TMP/sx-log-bodies"
           [ "$ok" = 1 ] && rm -f "$batch"
           return 0
         }
@@ -79,7 +82,8 @@ phases:
           LOG_DIRECT=1
           ship_logs; ship_logs; ship_logs
         }
-        trap flush_logs EXIT
+        # A build's own temp folder (local builds) goes when it ends: it held the build's secrets.
+        trap 'flush_logs; [ "$SX_TMP" = /tmp ] || rm -rf "$SX_TMP"' EXIT
         complete() {
           local ok=$1; local em; em=$(printf '%s' "${2:-}" | jesc); local vol="${3:-}"; local port="${4:-0}"
           local ds; ds=$(printf '%s' "${5:-}" | jesc); local db; db=$(printf '%s' "${6:-}" | jesc)
@@ -150,7 +154,7 @@ phases:
         timed() {  # timed "<what>" <command...>  returns what the command returned
           local what=$1; shift
           local began; began=$(date +%s%N)
-          "$@" > /tmp/sx-step-out 2>&1
+          "$@" > "$SX_TMP/sx-step-out" 2>&1
           local rc=$?
           local ms=$(( ($(date +%s%N) - began) / 1000000 ))
           # While a step works it is our own plumbing (Docker's credential warning,
@@ -161,7 +165,7 @@ phases:
           local line
           while IFS= read -r line || [ -n "$line" ]; do
             [ -n "$line" ] && $say "  $(redact "$line")"
-          done < /tmp/sx-step-out
+          done < "$SX_TMP/sx-step-out"
           $say "Setup: $what took $((ms / 1000)).$(( (ms % 1000) / 100 ))s ($result)"
           return $rc
         }
@@ -185,23 +189,43 @@ phases:
         AUTH_URL="$REPO_URL"
         if [ -n "${GITHUB_TOKEN:-}" ]; then AUTH_URL=$(printf '%s' "$REPO_URL" | sed "s#https://#https://x-access-token:${GITHUB_TOKEN}@#"); fi
         # >>> sx-clone
-        if ! git clone --depth 1 -- "$AUTH_URL" repo > /tmp/sx-clone-out 2>&1; then
+        if ! git clone --depth 1 -- "$AUTH_URL" repo > "$SX_TMP/sx-clone-out" 2>&1; then
           # git's own words say why. Anything before an @ in an address is a
           # credential, and the token is removed by name as well.
-          GIT_SAID=$(grep -E '^(fatal|error|remote):' /tmp/sx-clone-out | tail -n 5)
-          [ -n "$GIT_SAID" ] || GIT_SAID=$(tail -n 5 /tmp/sx-clone-out)
+          GIT_SAID=$(grep -E '^(fatal|error|remote):' "$SX_TMP/sx-clone-out" | tail -n 5)
+          [ -n "$GIT_SAID" ] || GIT_SAID=$(tail -n 5 "$SX_TMP/sx-clone-out")
           [ -n "${GITHUB_TOKEN:-}" ] && GIT_SAID="${GIT_SAID//"$GITHUB_TOKEN"/***}"
           GIT_SAID=$(printf '%s' "$GIT_SAID" | sed -E 's#(https?://)[^/@[:space:]]+@#\1#g')
           while IFS= read -r l; do [ -n "$l" ] && log "git: $l" error; done <<< "$GIT_SAID"
-          rm -f /tmp/sx-clone-out
+          rm -f "$SX_TMP/sx-clone-out"
           fail "Could not download your code. If the repository is private, give Symplax access (Apps, New app, Adjust GitHub App permissions), then redeploy."
         fi
-        rm -f /tmp/sx-clone-out
+        rm -f "$SX_TMP/sx-clone-out"
         # <<< sx-clone
         cd repo
         git fetch --depth 1 origin "$COMMIT_SHA" >/dev/null 2>&1 && git checkout -q "$COMMIT_SHA" 2>/dev/null || true
         # The clone saved the address with the token in .git/config.
         git remote set-url origin "$REPO_URL"
+        # A local build runs as root on the server itself, and an Apps server builds for many accounts. A link in the
+        # repository that leads out of it (a root directory, a Dockerfile, a package.json) would let the build read or
+        # write that server's own files. So no link may point outside the repository. CodeBuild runs each build on a
+        # machine of its own and is left as it was.
+        if [ -n "${SX_LOCAL_BUILD:-}" ]; then
+          SX_LINK_OUT=$(python3 -I - "$PWD" <<'LINKEOF'
+        import os, sys
+        root = os.path.realpath(sys.argv[1])
+        for top, dirs, files in os.walk(root):
+            for name in dirs + files:
+                path = os.path.join(top, name)
+                if os.path.islink(path):
+                    target = os.path.realpath(path)
+                    if target != root and not target.startswith(root + os.sep):
+                        print(os.path.relpath(path, root))
+                        sys.exit(0)
+        LINKEOF
+        )
+          [ -z "$SX_LINK_OUT" ] || fail "Your repository has a link that points outside it: $SX_LINK_OUT. Remove it, or point it at something inside the repository, then deploy again."
+        fi
         REPO_ROOT="$PWD"
         cd "${ROOT_PATH:-.}"
         SHORT_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "${COMMIT_SHA:0:7}")
@@ -858,7 +882,7 @@ phases:
         # ARG/ENV goes after every FROM since most Dockerfiles declare no ARG.
         set --
         if [ -n "${BUILD_ARGS_JSON:-}" ]; then
-          SX_AF=/tmp/sx-build-args
+          SX_AF="$SX_TMP/sx-build-args"
           SX_NAMES=$(python3 -I - "$SX_AF" <<'PYEOF'
         import json,os,re,shlex,sys
         try:
@@ -906,7 +930,7 @@ phases:
         # image's Config.Env, from docker history, and /run/secrets does not
         # exist in the image at all.
         if [ -n "${BUILD_SECRETS_JSON:-}" ]; then
-          SX_ENV_FILE=/tmp/sx-build-env
+          SX_ENV_FILE="$SX_TMP/sx-build-env"
           SX_SECRET_NAMES=$(python3 -I - "$SX_ENV_FILE" <<'SECEOF'
         import json, os, re, shlex, sys
 
@@ -1008,7 +1032,7 @@ phases:
         if [ -n "$PEAK" ]; then log "Peak build memory: $((PEAK / 1048576)) MB"; else log "Peak build memory: not available"; fi
         [ "$BUILD_RC" -ne 0 ] && fail "Docker build failed (exit $BUILD_RC)"
 
-        rm -f /tmp/sx-build-env
+        rm -f "$SX_TMP/sx-build-env"
         log "Image ready"
         complete true "" "$VOLS" "${PORT:-0}" "$DSTART" "$DBUILD"
         # Build succeeded, its outcome (not the best-effort callback) is the exit code.
